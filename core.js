@@ -370,7 +370,7 @@
    */
   function kurangKartu(k, konteks) {
     const m = [];
-    if (!(k.nominal > 0)) m.push('nominal'); if (!k.akun_id) m.push('akun');
+    if (!(k.nominal > 0)) m.push('nominal'); if (!k.akun_id || (k.jenis !== 'transfer' && k.akun_id === 'akun_piutang')) m.push('akun'); // Piutang hanya untuk Transfer
     // Refund: kategori diwarisi dari belanja asal (spek 4.5); bila tidak ketemu, dipilih di kartu.
     if (k.jenis === 'pengeluaran' && !k.kategori_id) m.push('kategori');
     if (k.jenis === 'refund' && !k.kategori_id && !(konteks && cariBelanjaAsal(k, konteks.transaksi, konteks.antrean))) m.push('kategori');
@@ -398,14 +398,15 @@
   function bisaUbahJenisKartu(k, akunList) {
     if (!k || k.status !== 'baru' || jenisKartu(k) || (k.jenis !== 'pengeluaran' && k.jenis !== 'transfer')) return false;
     const a = (akunList || []).find((x) => x.id === k.akun_id);
-    return !a || a.tipe === 'likuid';
+    return !a || a.tipe === 'likuid' || a.tipe === 'piutang'; // kartu yang salah terbaca akun Piutang tetap bisa dipindah ke Transfer
   }
   /** Pengeluaran ↔ Transfer. Kategori dikosongkan untuk Transfer; akun tujuan dikosongkan untuk Pengeluaran. */
   function ubahJenisKartu(k, jenis, ctx) {
     if (jenis !== 'pengeluaran' && jenis !== 'transfer') return false;
     if (k.jenis === jenis) return true;
     k.jenis = jenis;
-    if (jenis === 'transfer') k.kategori_id = ''; else k.akun_tujuan_id = '';
+    if (jenis === 'transfer') { k.kategori_id = ''; if (k.akun_id === 'akun_piutang') { k.akun_tujuan_id = 'akun_piutang'; k.akun_id = ''; } } // akun Piutang = tujuan; "Dari" dipilih sendiri
+    else k.akun_tujuan_id = '';
     k.kurang = kurangKartu(k); k.updated_at = isoWIB(ctx && ctx.now); k.rev = (k.rev || 1) + 1;
     return true;
   }
