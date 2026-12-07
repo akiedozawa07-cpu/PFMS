@@ -394,7 +394,7 @@
     dr.catatanAI.forEach(function (c) { els.push(h('div', { class: 'wrn' }, c)); });
     els.push(X.field('Merchant', h('input', { class: 'field', 'data-k': 'stkmer', value: dr.merchant, maxlength: 80, oninput: function (e) { dr.merchant = e.target.value; } })));
     els.push(X.field('Tanggal', h('input', { class: 'field', type: 'date', value: dr.tanggal, max: X.today(), onchange: function (e) { dr.tanggal = e.target.value; dr.jam = ''; X.render(); } })));
-    els.push(X.field('Akun bayar', h('div', { class: 'chips' }, d.akun.filter(function (a) { return a.aktif !== false && !a.deleted; }).map(function (a) {
+    els.push(X.field('Akun bayar', h('div', { class: 'chips' }, d.akun.filter(function (a) { return a.aktif !== false && !a.deleted && a.tipe !== 'piutang'; }).map(function (a) {
       return h('button', { class: 'pick', 'aria-pressed': dr.akun === a.id, onclick: function () { dr.akun = a.id; X.render(); } }, a.nama);
     }))));
     if (dr.metode_bayar) els.push(h('div', { class: 'note' }, 'Tertulis di struk: ' + dr.metode_bayar + '. Pastikan akun bayar sesuai.'));

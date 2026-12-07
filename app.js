@@ -50,9 +50,10 @@ function simpanPenuh() { const sm = Sinkron ? Sinkron.untukDisimpan() : null; re
 function simpan() { if (Sinkron) Sinkron.setelahUbah(); clearTimeout(saveTimer); saveTimer = setTimeout(async () => { await simpanPenuh(); if (!Store.ok) render(); }, 150); }
 
 // ---------- state ----------
-const A = { d: null, tab: 'dashboard', dompetSeg: 'akun', trxSeg: 'riwayat', akunId: null, page: null, q: null, modal: null, toast: null, filt: { jenis: '', tag: '', cari: '' }, ym: P.bulanWIB(new Date()), krOpen: false, antEdit: {}, adj: '', saldoAwalMode: {} };
+const A = { d: null, tab: 'dashboard', dompetSeg: 'akun', trxSeg: 'riwayat', akunId: null, page: null, q: null, modal: null, toast: null, filt: { jenis: '', tag: '', cari: '' }, ym: P.bulanWIB(new Date()), krOpen: false, antEdit: {}, antUrut: 'terbaru', antSumber: '', antSaring: '', adj: '', saldoAwalMode: {} };
 const dev = () => (A.d.device_id || '');
-const ctx = () => ({ akunList: A.d.akun, now: Date.now(), device_id: dev() });
+const ctx = () => ({ akunList: A.d.akun, now: Date.now(), device_id: dev(), transaksi: A.d.transaksi, antrean: A.d.antrean });
+const konteksAnt = () => ({ transaksi: A.d.transaksi, antrean: A.d.antrean });
 const akunNama = (id) => { const a = A.d.akun.find((x) => x.id === id); return a ? a.nama : '—'; };
 const katNama = (id) => { const k = A.d.kategori.find((x) => x.id === id); return k ? k.nama : ''; };
 const ringkas = () => P.ringkasSaldo(A.d.akun, A.d.transaksi);
@@ -78,7 +79,7 @@ function field(label, input) { return h('label', { class: 'col', style: 'gap:4px
 function vDashboard() {
   const d = A.d, r = ringkas(), ym = P.bulanWIB(new Date());
   const ang = P.anggaranBulan(ym, d, today()), ak = P.arusKas(d.transaksi, ym);
-  const belum = d.akun.filter((a) => !a.saldo_diisi).length;
+  const akunUtama = d.akun.filter((a) => a.tipe !== 'piutang' && a.aktif !== false), belum = akunUtama.filter((a) => !a.saldo_diisi).length; // Piutang opsional: tidak diminta saldo awalnya
   const pg = P.pengamanCC(r, d.pengaturan.rasio_pengaman_cc);
   const antBaru = d.antrean.filter((k) => !k.deleted && k.status === 'baru').length;
   const alerts = ang.baris.filter((b) => b.status === 'waspada' || b.status === 'lewat');
@@ -86,9 +87,9 @@ function vDashboard() {
   const out = [];
   out.push(h('div', { class: 'top' }, h('h1', null, 'Dashboard'), h('button', { class: 'icbtn', 'aria-label': 'Pengaturan', onclick: () => { A.page = 'pengaturan'; render(); } }, '⚙')));
   bannerSinkron().forEach((b) => out.push(b));
-  if (belum) out.push(card('am', h('div', { class: 'row' }, h('div', null, h('b', null, 'Saldo awal belum diisi'), h('div', { class: 'note' }, belum + ' dari 9 akun. Tanpa ini saldo mulai dari Rp 0.')), btn('Isi', 'ghost', () => { A.tab = 'dompet'; A.dompetSeg = 'akun'; render(); }))));
+  if (belum) out.push(card('am', h('div', { class: 'row' }, h('div', null, h('b', null, 'Saldo awal belum diisi'), h('div', { class: 'note' }, belum + ' dari ' + akunUtama.length + ' akun. Tanpa ini saldo mulai dari Rp 0.')), btn('Isi', 'ghost', () => { A.tab = 'dompet'; A.dompetSeg = 'akun'; render(); }))));
   if (!Store.ok) out.push(card('warn', h('b', null, 'Penyimpanan di perangkat ini tidak tersedia'), h('div', { class: 'note' }, 'Data hilang saat halaman ditutup. Ekspor cadangan di Pengaturan.')));
-  out.push(card('fin', h('div', { class: 'row' }, h('span', { class: 'lab' }, 'Total saldo · akun likuid'), chip('6 akun')), h('div', { class: 'big' }, rp(r.totalLikuid)), antBaru ? h('div', { class: 'note', style: 'margin-top:6px' }, 'Data belum final: ada ' + antBaru + ' kartu Antrean menunggu') : null));
+  out.push(card('fin', h('div', { class: 'row' }, h('span', { class: 'lab' }, 'Total saldo · akun likuid'), chip(d.akun.filter((a) => a.tipe === 'likuid' && a.aktif !== false).length + ' akun')), h('div', { class: 'big' }, rp(r.totalLikuid)), antBaru ? h('div', { class: 'note', style: 'margin-top:6px' }, 'Data belum final: ada ' + antBaru + ' kartu Antrean menunggu') : null));
   out.push(card('', h('button', { class: 'disc', 'aria-expanded': A.krOpen, onclick: () => { A.krOpen = !A.krOpen; render(); } },
     h('span', null, h('div', { style: 'font-weight:600' }, 'Tagihan kredit'), h('div', { class: 'note' }, pg.rasioSekarang !== null ? 'Pengaman CC: likuid ' + pg.rasioSekarang.toFixed(1).replace('.', ',') + '× tagihan · ambang ' + String(pg.ambang).replace('.', ',') + '×' : 'Pengaman CC: tidak ada tagihan CC BCA')),
     h('span', { class: 'row', style: 'gap:6px' }, h('b', { class: r.tagihanKredit ? 'neg' : '', style: 'white-space:nowrap' }, rp(r.tagihanKredit)), A.krOpen ? '▴' : '▾')),
@@ -154,15 +155,30 @@ function vTransaksi() {
 
 // ---------- ANTREAN ----------
 function vAntrean() {
-  const d = A.d, out = [];
-  const baru = d.antrean.filter((k) => !k.deleted && k.status === 'baru').sort((a, b) => (a.template === 'terjadwal_autodebet') - (b.template === 'terjadwal_autodebet'));
+  const d = A.d, out = [], kon = konteksAnt();
+  const semuaBaru = d.antrean.filter((k) => !k.deleted && k.status === 'baru');
+  const daftar = P.daftarAntrean(d.antrean, { urut: A.antUrut, sumber: A.antSumber, saring: A.antSaring }, kon);
   const abaikan = d.antrean.filter((k) => !k.deleted && k.status === 'diabaikan');
+  const lama = P.kartuAutodebetMenunggu(d.antrean);
   out.push(card('', h('div', { class: 'note' }, 'Kartu Antrean tidak mengubah saldo sampai kamu menyetujuinya. Email transaksi dibaca otomatis tiap 30 menit; tarik layar ke bawah untuk mengambil kartu terbaru.'), h('div', { class: 'row', style: 'margin-top:8px' }, btn('Catat tagihan CC BCA', 'ghost', () => bukaModal({ type: 'tagihanCC' })))));
-  const ring = P.ringkasSetujuiSemua(baru);
-  if (!baru.length) out.push(card('', h('b', null, 'Antrean kosong'), h('div', { class: 'note' }, 'Kartu dari email dan kartu Autodebet CC BCA akan muncul di sini.')));
-  baru.forEach((k) => out.push(kartuAntrean(k)));
-  if (ring.jumlah) out.push(card('', h('button', { class: 'btn pri full', onclick: () => bukaModal({ type: 'setujuiSemua' }) }, 'Setujui semua · ' + ring.jumlah + ' kartu · ' + rp(ring.total)), h('div', { class: 'note', style: 'margin-top:6px' }, 'Hanya kartu lengkap, tanpa tanda duplikat, tanpa kartu terjadwal. Ada konfirmasi sebelum disimpan.')));
-  if (abaikan.length) { out.push(h('div', { class: 'hd' }, 'Diabaikan')); abaikan.forEach((k) => out.push(card('', h('div', { class: 'row' }, h('span', null, h('div', { class: 't' }, k.keterangan || 'Tanpa keterangan'), h('div', { class: 's' }, rp(k.nominal || 0))), btn('Pulihkan', '', () => aksiBaru(() => P.abaikanKartu(k, false, ctx()))))))); }
+  // [pfms-v6 butir 1] Kartu Autodebet lama TIDAK dihapus diam-diam: dilaporkan di sini, lalu kamu yang memutuskan.
+  if (lama.length) out.push(card('am', h('b', null, lama.length + ' kartu Autodebet CC BCA lama masih menunggu'), h('div', { class: 'note' }, 'Tagihan CC BCA kini dibayar manual lewat myBCA dan kartu Autodebet tidak dibuat lagi. Kartu lama ini ' + lama.map((k) => rp(k.nominal || 0) + ' (jatuh tempo ' + tglPendek(k.tanggal_transaksi) + ')').join(', ') + ' tidak dihapus otomatis. Bila memang tidak ada autodebet, abaikan.'),
+    h('div', { class: 'row', style: 'margin-top:8px' }, btn('Abaikan semua kartu Autodebet', '', () => bukaModal({ type: 'confirm', title: 'Abaikan ' + lama.length + ' kartu Autodebet?', body: 'Tidak mengubah saldo. Kartu pindah ke daftar Diabaikan dan bisa dipulihkan.', label: 'Abaikan', ok: () => aksiBaru(() => { lama.forEach((k) => P.abaikanKartu(k, true, ctx())); toast('Kartu Autodebet diabaikan'); }) })))));
+  if (semuaBaru.length) {
+    const sumber = P.ringkasSumber(d.antrean), nBelum = semuaBaru.filter((k) => P.kurangKartu(k, kon).length).length, nDup = semuaBaru.filter((k) => k.tanda_duplikat).length;
+    const chipPilih = (lab, aktif, on) => h('button', { class: 'pick', 'aria-pressed': aktif, onclick: on }, lab);
+    out.push(card('', seg([['terbaru', 'Terbaru'], ['terbesar', 'Nominal terbesar']], A.antUrut, (v) => { A.antUrut = v; render(); }),
+      h('div', { class: 'lab', style: 'margin-top:8px' }, 'Sumber'),
+      h('div', { class: 'chips', style: 'margin-top:4px' }, [chipPilih('Semua · ' + semuaBaru.length, !A.antSumber, () => { A.antSumber = ''; render(); })].concat(sumber.map((x) => chipPilih(x.sumber + ' · ' + x.jumlah, A.antSumber === x.sumber, () => { A.antSumber = A.antSumber === x.sumber ? '' : x.sumber; render(); })))),
+      h('div', { class: 'lab', style: 'margin-top:8px' }, 'Saring'),
+      h('div', { class: 'chips', style: 'margin-top:4px' }, [chipPilih('Semua', !A.antSaring, () => { A.antSaring = ''; render(); }), chipPilih('Belum lengkap · ' + nBelum, A.antSaring === 'belum_lengkap', () => { A.antSaring = A.antSaring === 'belum_lengkap' ? '' : 'belum_lengkap'; render(); }), chipPilih('Mungkin duplikat · ' + nDup, A.antSaring === 'duplikat', () => { A.antSaring = A.antSaring === 'duplikat' ? '' : 'duplikat'; render(); })])));
+  }
+  const ring = P.ringkasSetujuiSemua(daftar, kon);
+  if (!semuaBaru.length) out.push(card('', h('b', null, 'Antrean kosong'), h('div', { class: 'note' }, 'Kartu dari email akan muncul di sini.')));
+  else if (!daftar.length) out.push(card('', h('b', null, 'Tidak ada kartu yang cocok'), h('div', { class: 'note' }, 'Ubah sumber atau saringan di atas.'), h('div', { style: 'margin-top:6px' }, btn('Tampilkan semua', '', () => { A.antSumber = ''; A.antSaring = ''; render(); }))));
+  daftar.forEach((k) => out.push(kartuAntrean(k)));
+  if (ring.jumlah) out.push(card('', h('button', { class: 'btn pri full', onclick: () => bukaModal({ type: 'setujuiSemua', ids: daftar.map((k) => k.id) }) }, 'Setujui semua · ' + ring.jumlah + ' kartu · ' + rp(ring.total)), h('div', { class: 'note', style: 'margin-top:6px' }, 'Hanya kartu lengkap di daftar yang sedang tampil, tanpa tanda duplikat, tanpa kartu terjadwal. Ada konfirmasi sebelum disimpan.')));
+  if (abaikan.length) { out.push(h('div', { class: 'hd' }, 'Diabaikan')); abaikan.forEach((k) => out.push(card('', h('div', { class: 'row' }, h('span', null, h('div', { class: 't' }, k.keterangan || k.nama_penerima || 'Tanpa keterangan'), h('div', { class: 's' }, rp(k.nominal || 0))), btn('Pulihkan', '', () => aksiBaru(() => P.abaikanKartu(k, false, ctx()))))))); }
   return out;
 }
 // Nama sumber email untuk chip kartu (id template dari pembaca email, spek 4.1).
@@ -176,28 +192,40 @@ function saranAkunKartu(k) {
   return lalu && A.d.akun.some((a) => a.id === lalu.akun_id) ? lalu.akun_id : '';
 }
 function kartuAntrean(k) {
-  const d = A.d, kurang = P.kurangKartu(k), auto = k.template === 'terjadwal_autodebet', edit = A.antEdit[k.id], saranAkun = saranAkunKartu(k);
+  const d = A.d, kon = konteksAnt(), kurang = P.kurangKartu(k, kon), auto = k.template === 'terjadwal_autodebet', edit = A.antEdit[k.id], saranAkun = saranAkunKartu(k);
+  const asalRefund = k.jenis === 'refund' ? P.cariBelanjaAsal(k, d.transaksi, d.antrean) : null;
+  const merchant = P.merchantKartu(k);
   const serupa = k.kategori_id ? P.kartuSerupa(k, d.antrean) : [];
   const sel = (val, opts, on) => h('select', { class: 'field', onchange: (e) => on(e.target.value) }, h('option', { value: '' }, 'Pilih…'), opts.map(([v, t]) => h('option', Object.assign({ value: v }, v === val ? { selected: true } : {}), t)));
-  const mut = (f) => { f(); k.updated_at = P.isoWIB(); k.rev = (k.rev || 1) + 1; k.kurang = P.kurangKartu(k); simpan(); render(); };
+  const mut = (f) => { f(); k.updated_at = P.isoWIB(); k.rev = (k.rev || 1) + 1; k.kurang = P.kurangKartu(k, kon); simpan(); render(); };
+  const galat = (r) => { if (!r.ok) toast(r.galat[0]); else { simpan(); } return r.ok; };
   const body = [
     h('div', { class: 'row' }, h('div', { class: 'chips' }, auto ? [chip('Terjadwal', 'dash'), chip('Tanpa email')] : [chip(k.jenis), k.template ? chip(NAMA_TEMPLATE[k.template] || k.template) : null, kurang.length ? chip('Tidak lengkap', 'am') : chip('Lengkap', 'em'), k.tanda_duplikat ? chip('Mungkin duplikat', 'am') : null]), h('b', null, rp(k.nominal || 0))),
-    h('div', { class: 't', style: 'margin-top:6px;font-weight:600' }, k.keterangan || 'Tanpa keterangan'),
+    h('div', { class: 't', style: 'margin-top:6px;font-weight:600' }, k.keterangan || merchant || 'Tanpa keterangan'),
+    // Judul = keterangan buatanmu; nama merchant dari email tetap tampil kecil di bawahnya.
+    merchant && P.catatanMerchant(k) ? h('div', { class: 's' }, 'Merchant: ' + merchant) : null,
+    asalRefund ? h('div', { class: 'note' }, 'Refund dari belanja ' + tglPendek(asalRefund.tanggal) + ' · ' + (asalRefund.keterangan || merchant) + ' · kategori ' + katNama(asalRefund.kategori_id) + ' diwarisi') : null,
     h('div', { class: 'note' }, (k.jenis === 'transfer' ? akunNama(k.akun_id) + ' → ' + akunNama(k.akun_tujuan_id) : (k.kategori_id ? katNama(k.kategori_id) : 'Kategori belum dipilih') + ' · ' + akunNama(k.akun_id)) + (Number(k.biaya_admin) > 0 ? ' · admin ' + rp(Number(k.biaya_admin)) : '')),
     saranAkun ? h('div', { class: 'row', style: 'justify-content:flex-start;gap:8px;margin-top:6px' }, h('span', { class: 'note' }, 'Terakhir dipakai:'), h('button', { class: 'pick', onclick: () => mut(() => { k.akun_id = saranAkun; }) }, akunNama(saranAkun))) : null,
     serupa.length ? h('button', { class: 'pick', style: 'margin-top:6px', onclick: () => aksiBaru(() => { const n = P.terapkanKategoriSerupa(k, d.antrean, ctx()); toast('Kategori ' + katNama(k.kategori_id) + ' diterapkan ke ' + n + ' kartu'); }) },
-      'Terapkan ' + katNama(k.kategori_id) + ' ke ' + serupa.length + ' kartu lain dari ' + (k.keterangan || 'penerima ini') + ' ›') : null,
+      'Terapkan ' + katNama(k.kategori_id) + ' ke ' + serupa.length + ' kartu lain dari ' + (merchant || 'penerima ini') + ' ›') : null,
     k.tanggal_transaksi ? h('div', { class: 'note' }, (auto ? 'Jatuh tempo ' : '') + tglPendek(k.tanggal_transaksi)) : null,
     k.catatan ? h('div', { class: 'note' }, k.catatan) : null,
   ];
   if (auto) body.push(h('div', { class: 'note', style: 'margin-top:6px' }, 'Tanpa email bukti. Nominal = tagihan − pembayaran manual yang sudah tercatat. Setujui hanya setelah saldo BCA terlihat berkurang.'), h('label', { class: 'row', style: 'justify-content:flex-start;gap:10px;min-height:44px' }, h('input', { type: 'checkbox', checked: !!A.antEdit['ok_' + k.id], onchange: (e) => { A.antEdit['ok_' + k.id] = e.target.checked; render(); }, style: 'width:22px;height:22px' }), h('span', { style: 'font-size:13px' }, 'Saldo BCA sudah berkurang')));
+  if (edit && !auto) {
+    body.push(h('div', { class: 'col', style: 'margin-top:8px' },
+      field('Keterangan', h('input', { class: 'field', 'data-k': 'ketk_' + k.id, value: k.keterangan || '', placeholder: merchant || 'Mis. Celana jogging', oninput: (e) => { P.ubahKartu(k, { keterangan: e.target.value }, ctx()); simpan(); } })),
+      field('Nominal', h('input', { class: 'field', 'data-k': 'nomk_' + k.id, inputmode: 'numeric', placeholder: 'Rp 0', value: k.nominal ? Number(k.nominal).toLocaleString('id-ID') : '', oninput: (e) => { const n = parseInt(e.target.value.replace(/\D/g, '').slice(0, 12) || '0', 10); if (n > 0) { P.ubahKartu(k, { nominal: n }, ctx()); simpan(); } render(); } })),
+      field('Tanggal', h('input', { class: 'field', type: 'date', 'data-k': 'tglk_' + k.id, value: P.tglWIB(k.tanggal_transaksi || new Date()), max: today(), onchange: (e) => { if (e.target.value) galat(P.ubahKartu(k, { tanggal: e.target.value }, ctx())); render(); } }))));
+  }
   if (edit || kurang.length) {
     body.push(h('div', { class: 'col', style: 'margin-top:8px' },
       // Transfer myBCA/Flip ke rekening sendiri tercatat Pengeluaran oleh pembaca email; di sini bisa dipindah ke Transfer.
       P.bisaUbahJenisKartu(k, d.akun) ? field('Jenis', seg([['pengeluaran', 'Pengeluaran'], ['transfer', 'Transfer']], k.jenis, (v) => mut(() => { P.ubahJenisKartu(k, v, ctx()); }))) : null,
-      k.jenis !== 'transfer' ? field('Kategori / sumber', sel(k.kategori_id, d.kategori.filter((x) => !x.sistem && x.jenis === (k.jenis === 'pemasukan' ? 'pemasukan' : 'pengeluaran')).map((x) => [x.id, x.nama]), (v) => mut(() => { k.kategori_id = v; }))) : null,
-      field(k.jenis === 'transfer' ? 'Dari' : 'Akun', sel(k.akun_id, d.akun.filter((a) => k.jenis !== 'transfer' || a.tipe === 'likuid').map((a) => [a.id, a.nama]), (v) => mut(() => { k.akun_id = v; }))),
-      k.jenis === 'transfer' ? field('Ke', sel(k.akun_tujuan_id, d.akun.filter((a) => a.id !== k.akun_id).map((a) => [a.id, a.nama]), (v) => mut(() => { k.akun_tujuan_id = v; }))) : null,
+      k.jenis !== 'transfer' && !(asalRefund && !edit) ? field(asalRefund ? 'Kategori (diwarisi; ubah bila perlu)' : 'Kategori / sumber', sel(k.kategori_id || (asalRefund ? asalRefund.kategori_id : ''), d.kategori.filter((x) => !x.deleted && !x.sistem && x.jenis === (k.jenis === 'pemasukan' ? 'pemasukan' : 'pengeluaran') && (x.aktif !== false || x.id === k.kategori_id)).map((x) => [x.id, x.nama + (x.aktif === false ? ' (nonaktif)' : '')]), (v) => mut(() => { k.kategori_id = v; }))) : null,
+      field(k.jenis === 'transfer' ? 'Dari' : 'Akun', sel(k.akun_id, P.akunUntuk(d.akun, k.jenis === 'transfer' ? 'asal' : k.jenis === 'pemasukan' ? 'masuk' : 'bayar').map((a) => [a.id, a.nama]), (v) => mut(() => { k.akun_id = v; }))),
+      k.jenis === 'transfer' ? field('Ke', sel(k.akun_tujuan_id, P.akunUntuk(d.akun, 'tujuan', k.akun_id).map((a) => [a.id, a.nama]), (v) => mut(() => { k.akun_tujuan_id = v; }))) : null,
       k.jenis === 'pemasukan' ? field('Tag', seg([['H', 'H'], ['S', 'S']], k.tag || '', (v) => mut(() => { k.tag = v; }))) : null));
   }
   const aksi = [];
@@ -212,9 +240,9 @@ function kartuAntrean(k) {
         if (baris.some((x) => x.bukti_email_ids)) { toast('Struk ini sudah punya bukti email. Pilih Tetap catat atau Abaikan.'); return; }
         t = baris[0] || t;
       }
-      k.status = 'digabung';
+      k.status = 'digabung'; k.updated_at = P.isoWIB(); k.rev = (k.rev || 1) + 1;
       if (t) { t.bukti_email_ids = [t.bukti_email_ids, k.gmail_message_id || k.id].filter(Boolean).join(','); t.updated_at = P.isoWIB(); t.rev = (t.rev || 1) + 1; toast('Digabung sebagai bukti, tidak menambah transaksi'); }
-      else toast('Digabung. Setujui kartu pasangannya untuk mencatat transaksinya.');
+      else toast('Digabung. Bukti emailnya ikut tercatat saat kartu pasangannya disetujui.');
     })));
     aksi.push(btn('Tetap catat', 'pri', () => setujui(k, { tetapCatat: true })));
   } else {
@@ -246,25 +274,32 @@ function vDompet() {
 function vAkun() {
   const d = A.d, r = ringkas(), due = new Set(P.pengingatSaldo(d.akun.filter((a) => a.saldo_diisi), Date.now(), d.pengaturan.interval_pengingat_saldo_hari));
   const baris = (a) => h('button', { class: 'item', onclick: () => { A.akunId = a.id; A.adj = ''; render(); } },
-    h('span', null, h('div', { class: 't' }, a.nama, !a.punya_email ? h('span', { style: 'margin-left:6px' }, chip('tanpa email', 'dash')) : null, !a.saldo_diisi ? h('span', { style: 'margin-left:6px' }, chip('saldo awal belum diisi', 'am')) : due.has(a.id) ? h('span', { style: 'margin-left:6px' }, chip('perlu dicek', 'am')) : null),
+    h('span', null, h('div', { class: 't' }, a.nama, !a.punya_email && a.tipe !== 'piutang' ? h('span', { style: 'margin-left:6px' }, chip('tanpa email', 'dash')) : null, !a.saldo_diisi && a.tipe !== 'piutang' ? h('span', { style: 'margin-left:6px' }, chip('saldo awal belum diisi', 'am')) : due.has(a.id) ? h('span', { style: 'margin-left:6px' }, chip('perlu dicek', 'am')) : null),
       h('div', { class: 's' }, a.terakhir_dicek ? 'dicek ' + tglPendek(a.terakhir_dicek) : 'belum pernah dicek')),
     h('span', { class: 'amt ' + (a.tipe === 'kredit' && r.perAkun[a.id] < 0 ? 'neg' : '') }, a.tipe === 'kredit' ? rp(Math.max(0, -r.perAkun[a.id])) : rp(r.perAkun[a.id])));
   return [
     h('div', { class: 'grid2' }, btn('Transfer', '', () => openQuick('transfer')), btn('Bayar tagihan', 'ghost', () => openQuick('transfer', { akunTujuan: 'akun_ccbca' }))),
-    card('', h('div', { class: 'row' }, h('b', null, 'Likuid'), h('span', { class: 'amt' }, rp(r.totalLikuid))), d.akun.filter((a) => a.tipe === 'likuid').map(baris)),
+    card('', h('div', { class: 'row' }, h('b', null, 'Likuid'), h('span', { class: 'amt' }, rp(r.totalLikuid))), d.akun.filter((a) => a.tipe === 'likuid' && a.aktif !== false).map(baris)),
     card('', h('div', { class: 'row' }, h('b', null, 'Kredit · tagihan'), h('span', { class: 'amt neg' }, rp(r.tagihanKredit))), d.akun.filter((a) => a.tipe === 'kredit').map(baris)),
+    // [pfms-v6 butir 9] Piutang = uang yang kamu pinjamkan. Terpisah: tidak ikut Total saldo maupun tagihan kredit.
+    d.akun.some((a) => !a.deleted && a.tipe === 'piutang' && a.aktif !== false) ? card('', h('div', { class: 'row' }, h('b', null, 'Piutang'), h('span', { class: 'amt' }, rp(r.totalPiutang))), d.akun.filter((a) => !a.deleted && a.tipe === 'piutang' && a.aktif !== false).map(baris),
+      h('div', { class: 'note' }, 'Uang yang kamu pinjamkan. Tidak ikut Total saldo. Pinjam = Transfer ke Piutang; dikembalikan = Transfer dari Piutang.'),
+      h('div', { class: 'grid2', style: 'margin-top:8px' }, btn('Catat pinjaman', 'ghost', () => openQuick('transfer', { akunTujuan: 'akun_piutang' })), btn('Dikembalikan', 'ghost', () => openQuick('transfer', { akun: 'akun_piutang', akunTujuan: A.d.pengaturan.akun_default })))) : null,
   ];
 }
 function vAkunDetail() {
   const d = A.d, a = d.akun.find((x) => x.id === A.akunId), saldo = P.saldoAkun(a, d.transaksi), kredit = a.tipe === 'kredit';
   const tampil = kredit ? Math.max(0, -saldo) : saldo;
   const out = [h('button', { class: 'btn', style: 'align-self:flex-start', onclick: () => { A.akunId = null; render(); } }, '‹ Akun')];
-  out.push(card('fin', h('div', { class: 'row' }, h('b', null, a.nama), h('span', null, !a.punya_email ? chip('tanpa email', 'dash') : chip('email terhubung'))), h('div', { class: 'lab', style: 'margin-top:6px' }, kredit ? 'Tagihan berjalan' : 'Saldo tercatat'), h('div', { class: 'big' }, rp(tampil)), h('div', { class: 'note' }, a.terakhir_dicek ? 'Terakhir dicek ' + tglPendek(a.terakhir_dicek) : 'Belum pernah dicek')));
-  const aksiRow = [btn(kredit ? 'Bayar tagihan' : 'Transfer / Top-up', 'ghost', () => openQuick('transfer', kredit ? { akunTujuan: a.id } : { akunTujuan: a.id === 'akun_bca' ? '' : a.id, akun: a.id === 'akun_bca' ? a.id : undefined }))];
-  out.push(h('div', { class: 'grid2' }, aksiRow, btn(a.saldo_diisi ? 'Ubah saldo awal' : 'Isi saldo awal', a.saldo_diisi ? '' : 'pri', () => bukaModal({ type: 'saldoAwal', id: a.id }))));
+  out.push(card('fin', h('div', { class: 'row' }, h('b', null, a.nama), h('span', null, a.tipe === 'piutang' ? chip('piutang', 'dash') : !a.punya_email ? chip('tanpa email', 'dash') : chip('email terhubung'))), h('div', { class: 'lab', style: 'margin-top:6px' }, kredit ? 'Tagihan berjalan' : a.tipe === 'piutang' ? 'Masih dipinjam orang' : 'Saldo tercatat'), h('div', { class: 'big' }, rp(tampil)), h('div', { class: 'note' }, a.terakhir_dicek ? 'Terakhir dicek ' + tglPendek(a.terakhir_dicek) : 'Belum pernah dicek')));
+  const piutang = a.tipe === 'piutang';
+  const aksiRow = piutang ? [btn('Catat pinjaman', 'ghost', () => openQuick('transfer', { akunTujuan: a.id })), btn('Dikembalikan', 'ghost', () => openQuick('transfer', { akun: a.id, akunTujuan: A.d.pengaturan.akun_default }))]
+    : [btn(kredit ? 'Bayar tagihan' : 'Transfer / Top-up', 'ghost', () => openQuick('transfer', kredit ? { akunTujuan: a.id } : { akunTujuan: a.id === 'akun_bca' ? '' : a.id, akun: a.id === 'akun_bca' ? a.id : undefined }))];
+  if (piutang) out.push(h('div', { class: 'grid2' }, aksiRow));
+  out.push(h('div', { class: 'grid2' }, piutang ? [] : aksiRow, btn(a.saldo_diisi ? 'Ubah saldo awal' : 'Isi saldo awal', a.saldo_diisi ? '' : 'pri', () => bukaModal({ type: 'saldoAwal', id: a.id }))));
   const sebenarnya = A.adj === '' ? null : parseInt(A.adj, 10);
   const selisih = sebenarnya === null || isNaN(sebenarnya) ? null : (kredit ? -sebenarnya : sebenarnya) - saldo;
-  out.push(card('', h('b', null, 'Sesuaikan saldo'), h('div', { class: 'note' }, kredit ? 'Masukkan tagihan sebenarnya saat ini.' : 'Masukkan saldo sebenarnya dari aplikasi bank/e-wallet.'),
+  out.push(card('', h('b', null, 'Sesuaikan saldo'), h('div', { class: 'note' }, kredit ? 'Masukkan tagihan sebenarnya saat ini.' : piutang ? 'Masukkan jumlah yang saat ini masih dipinjam orang.' : 'Masukkan saldo sebenarnya dari aplikasi bank/e-wallet.'),
     h('input', { class: 'field', 'data-k': 'adj', inputmode: 'numeric', placeholder: kredit ? 'Tagihan sebenarnya' : 'Saldo sebenarnya', value: A.adj, style: 'margin-top:8px', oninput: (e) => { A.adj = e.target.value.replace(/\D/g, '').slice(0, 12); render(); } }),
     selisih !== null ? h('div', { class: selisih === 0 ? 'note' : 'wrn', style: 'margin-top:6px' }, selisih === 0 ? 'Cocok. Hanya waktu cek yang diperbarui.' : 'Selisih ' + (selisih > 0 ? '+ ' : '− ') + rp(Math.abs(selisih)) + ' akan dicatat sebagai Penyesuaian saldo (tidak memotong pagu).') : null,
     h('div', { class: 'grid2', style: 'margin-top:8px' }, btn('Cocok', 'ghost', () => aksiBaru(() => { P.sesuaikanSaldo(a, d.transaksi, saldo, ctx()); toast(a.nama + ' dicek, saldo cocok'); }), { style: 'flex:1' }),
@@ -312,10 +347,17 @@ function qBaru(mode, pre) {
   return q;
 }
 function openQuick(mode, pre) { A.q = qBaru(mode, pre); if (mode === 'transfer') qRute(); render(); }
+/** Catatan transaksi dari kartu email diawali baris "Merchant: …" (nama dari email). Dipisah supaya tidak hilang saat Ubah. */
+function bagiCatatan(c) {
+  const baris = String(c || '').split('\n');
+  if (baris[0] && baris[0].indexOf(AWAL_MERCHANT) === 0) return { merchant: baris[0], catatan: baris.slice(1).join('\n').replace(/^\n+/, '') };
+  return { merchant: '', catatan: String(c || '') };
+}
 function qDariTrx(t) {
   const d = A.d, adm = P.hidup(d.transaksi).find((x) => x.induk_id === t.id);
-  return qBaru(t.jenis, { editId: t.id, nominal: String(t.nominal), kategori: t.jenis === 'pengeluaran' ? t.kategori_id : '', sumber: t.jenis === 'pemasukan' ? t.kategori_id : '', tag: t.tag || 'H', akun: t.akun_id, akunTujuan: t.akun_tujuan_id || '', tanggal: P.tglWIB(t.tanggal), admin: adm ? String(adm.nominal) : '', saluran: t.saluran || '', keterangan: t.keterangan || '', catatan: t.catatan || '', targetId: t.target_id || '', detail: !!(t.keterangan || t.catatan) });
+  return qBaru(t.jenis, { editId: t.id, nominal: String(t.nominal), kategori: t.jenis === 'pengeluaran' ? t.kategori_id : '', sumber: t.jenis === 'pemasukan' ? t.kategori_id : '', tag: t.tag || 'H', akun: t.akun_id, akunTujuan: t.akun_tujuan_id || '', tanggal: P.tglWIB(t.tanggal), admin: adm ? String(adm.nominal) : '', saluran: t.saluran || '', keterangan: t.keterangan || '', catatan: bagiCatatan(t.catatan).catatan, merchantBaris: bagiCatatan(t.catatan).merchant, targetId: t.target_id || '', detail: !!(t.keterangan || t.catatan) });
 }
+const AWAL_MERCHANT = 'Merchant: ';
 const QF = { nominal: 'nominal', akun_id: 'akun', akun_tujuan_id: 'akunTujuan', tanggal: 'tanggal', biaya_admin: 'admin', saluran: 'saluran', keterangan: 'keterangan' };
 function qParser() {
   const q = A.q; if (q.editId) return;
@@ -348,17 +390,12 @@ function qSimpan() {
   q.cobaSimpan = true; if (!v.ok) { render(); return; }
   const asal = q.teks.trim() ? 'ketik_cepat' : 'manual';
   if (q.editId) {
-    const t = d.transaksi.find((x) => x.id === q.editId), ts = P.isoWIB(); const ket = q.keterangan.trim();
+    const t = d.transaksi.find((x) => x.id === q.editId); const ket = q.keterangan.trim();
     const tglBaru = q.tanggal === P.tglWIB(t.tanggal) ? t.tanggal : tglISO;
-    Object.assign(t, { nominal, tanggal: tglBaru, akun_id: q.akun, keterangan: ket, catatan: q.catatan, updated_at: ts, rev: (t.rev || 1) + 1, device_id: dev() });
-    if (q.mode === 'pengeluaran') t.kategori_id = q.kategori; if (q.mode === 'pemasukan') { t.kategori_id = q.sumber; t.tag = q.tag; }
-    if (q.mode === 'transfer') {
-      t.akun_tujuan_id = q.akunTujuan; t.saluran = q.saluran;
-      const adm = d.transaksi.find((x) => x.induk_id === t.id), na = q.admin ? parseInt(q.admin, 10) : 0;
-      if (adm && na > 0) Object.assign(adm, { nominal: na, akun_id: t.akun_id, tanggal: t.tanggal, deleted: false, updated_at: ts, rev: (adm.rev || 1) + 1 });
-      else if (adm) { adm.deleted = true; adm.updated_at = ts; adm.rev = (adm.rev || 1) + 1; }
-      else if (na > 0) d.transaksi.push(P.barisTransaksi({ jenis: 'pengeluaran', tanggal: t.tanggal, nominal: na, akun_id: t.akun_id, kategori_id: 'kat_biayaadmin', keterangan: 'Biaya admin', induk_id: t.id }, ctx()));
-    }
+    // Baris "Merchant: …" dari kartu email dijaga; hanya catatan buatanmu yang diedit. Biaya Admin, bukti email, asal, dan antrean_id ikut aturan terapkanUbah (core.js).
+    const catatan = [q.merchantBaris, String(q.catatan || '').replace(/^\n+/, '')].filter((x) => x && x.trim()).join('\n');
+    const hasil = P.terapkanUbah(d.transaksi, t.id, { nominal, tanggal: tglBaru, akun_id: q.akun, keterangan: ket, catatan, kategori_id: q.mode === 'pengeluaran' ? q.kategori : q.mode === 'pemasukan' ? q.sumber : undefined, tag: q.mode === 'pemasukan' ? q.tag : undefined, akun_tujuan_id: q.akunTujuan, saluran: q.saluran, biaya_admin: q.admin ? parseInt(q.admin, 10) : 0 }, ctx());
+    if (!hasil.ok) { toast(hasil.galat[0]); return; }
     A.q = null; simpan(); toast('Perubahan disimpan'); return;
   }
   let baris;
@@ -380,8 +417,8 @@ function vQuick() {
   if (q.pick) {
     const asal = q.pick === 'asal';
     return h('div', { class: 'sheet' }, h('div', { class: 'row' }, h('h2', { style: 'font-size:18px' }, asal ? 'Akun asal' : 'Akun tujuan'), btn('Batal', '', () => { q.pick = null; render(); })),
-      d.akun.filter((a) => a.aktif !== false).map((a) => { const mati = asal ? a.tipe === 'kredit' : a.id === q.akun; const alasan = asal ? (a.tipe === 'kredit' ? 'Hanya bisa jadi tujuan' : '') : (a.id === q.akun ? 'Sudah jadi akun asal' : a.tipe === 'kredit' ? 'Tagihan' : '');
-        return h('button', { class: 'item', disabled: mati, style: mati ? 'opacity:.45' : '', onclick: () => { qSet(asal ? 'akun' : 'akunTujuan', a.id); q.pick = null; render(); } }, h('span', null, h('div', { class: 't' }, a.nama), h('div', { class: 's' }, alasan || (a.tipe === 'kredit' ? 'kredit' : 'likuid'))), (asal ? q.akun : q.akunTujuan) === a.id ? h('span', { class: 'pos' }, '✓') : null); }));
+      d.akun.filter((a) => a.aktif !== false && !a.deleted).map((a) => { const mati = asal ? !(a.tipe === 'likuid' || a.tipe === 'piutang') : a.id === q.akun; const alasan = asal ? (a.tipe === 'kredit' ? 'Hanya bisa jadi tujuan' : '') : (a.id === q.akun ? 'Sudah jadi akun asal' : a.tipe === 'kredit' ? 'Tagihan' : a.tipe === 'piutang' ? 'Piutang' : '');
+        return h('button', { class: 'item', disabled: mati, style: mati ? 'opacity:.45' : '', onclick: () => { qSet(asal ? 'akun' : 'akunTujuan', a.id); q.pick = null; render(); } }, h('span', null, h('div', { class: 't' }, a.nama), h('div', { class: 's' }, alasan || (a.tipe === 'kredit' ? 'kredit' : a.tipe === 'piutang' ? 'piutang' : 'likuid'))), (asal ? q.akun : q.akunTujuan) === a.id ? h('span', { class: 'pos' }, '✓') : null); }));
   }
   const { v, warn, nominal } = qIsi();
   const els = [];
@@ -396,9 +433,9 @@ function vQuick() {
   }
   const fmt = nominal ? nominal.toLocaleString('id-ID') : '0';
   els.push(h('div', null, h('div', { class: 'row' }, h('span', { class: 'lab' }, 'Nominal'), q.auto.nominal ? chip('dari ketik cepat', 'dash') : null), h('div', { class: 'nom' }, 'Rp ' + fmt), h('input', { class: 'nomin field', 'data-k': 'nomin', inputmode: 'numeric', placeholder: 'Rp 0', value: nominal ? fmt : '', style: 'height:56px', oninput: (e) => qSet('nominal', e.target.value.replace(/\D/g, '').replace(/^0+/, '').slice(0, 12)) })));
-  if (q.mode === 'pengeluaran') els.push(field('Kategori', h('div', { class: 'chips' }, d.kategori.filter((k) => k.jenis === 'pengeluaran' && !k.sistem && k.aktif !== false).map((k) => h('button', { class: 'pick', 'aria-pressed': q.kategori === k.id, onclick: () => qSet('kategori', k.id) }, k.nama, q.auto.kategori && q.kategori === k.id ? h('i', { class: 'm' }) : null)))));
+  if (q.mode === 'pengeluaran') els.push(field('Kategori', h('div', { class: 'chips' }, d.kategori.filter((k) => !k.deleted && k.jenis === 'pengeluaran' && !k.sistem && (k.aktif !== false || k.id === q.kategori)).map((k) => h('button', { class: 'pick', 'aria-pressed': q.kategori === k.id, onclick: () => qSet('kategori', k.id) }, k.nama, q.auto.kategori && q.kategori === k.id ? h('i', { class: 'm' }) : null)))));
   if (q.mode === 'pemasukan') {
-    els.push(field('Sumber', h('div', { class: 'chips' }, d.kategori.filter((k) => k.jenis === 'pemasukan').map((k) => h('button', { class: 'pick', 'aria-pressed': q.sumber === k.id, onclick: () => qSet('sumber', k.id) }, k.nama, q.auto.sumber && q.sumber === k.id ? h('i', { class: 'm' }) : null)))));
+    els.push(field('Sumber', h('div', { class: 'chips' }, d.kategori.filter((k) => !k.deleted && k.jenis === 'pemasukan' && (k.aktif !== false || k.id === q.sumber)).map((k) => h('button', { class: 'pick', 'aria-pressed': q.sumber === k.id, onclick: () => qSet('sumber', k.id) }, k.nama, q.auto.sumber && q.sumber === k.id ? h('i', { class: 'm' }) : null)))));
     els.push(field('Tag (default H)', h('div', { class: 'chips' }, h('button', { class: 'pick', 'aria-pressed': q.tag === 'H', onclick: () => qSet('tag', 'H') }, 'H'), h('button', { class: 'pick s', 'aria-pressed': q.tag === 'S', onclick: () => qSet('tag', 'S') }, 'S'))));
     if (q.tag === 'S') els.push(h('div', { class: 'note' }, 'Tag S hanya catatan; saldo akun bertambah penuh dan tidak dihitung di arus kas.'));
   }
@@ -411,7 +448,7 @@ function vQuick() {
     els.push(field('Saluran (opsional)', h('div', { class: 'chips' }, [['', 'Tanpa'], ['Flip', 'Flip'], ['BI FAST', 'BI FAST']].map(([k, t]) => h('button', { class: 'pick', 'aria-pressed': q.saluran === k, onclick: () => qSet('saluran', k) }, t)))));
     els.push(h('div', { class: 'note' }, 'Transfer tidak memotong pagu dan tidak masuk arus kas. Biaya admin dicatat sebagai pengeluaran terpisah.'));
   } else {
-    els.push(field(q.mode === 'pemasukan' ? 'Masuk ke akun' : 'Akun bayar', h('div', { class: 'chips' }, d.akun.filter((a) => a.aktif !== false && (q.mode === 'pengeluaran' || a.tipe === 'likuid')).map((a) => h('button', { class: 'pick', 'aria-pressed': q.akun === a.id, onclick: () => qSet('akun', a.id) }, a.nama, q.auto.akun && q.akun === a.id ? h('i', { class: 'm' }) : null)))));
+    els.push(field(q.mode === 'pemasukan' ? 'Masuk ke akun' : 'Akun bayar', h('div', { class: 'chips' }, P.akunUntuk(d.akun, q.mode === 'pengeluaran' ? 'bayar' : 'masuk').map((a) => h('button', { class: 'pick', 'aria-pressed': q.akun === a.id, onclick: () => qSet('akun', a.id) }, a.nama, q.auto.akun && q.akun === a.id ? h('i', { class: 'm' }) : null)))));
   }
   els.push(field('Tanggal', h('input', { class: 'field', type: 'date', value: q.tanggal, max: today(), onchange: (e) => qSet('tanggal', e.target.value || today()) })));
   els.push(h('button', { class: 'btn', style: 'align-self:flex-start;min-height:40px', onclick: () => { q.detail = !q.detail; render(); } }, q.detail ? '− Sembunyikan detail' : '+ Tambah detail'));
@@ -434,14 +471,22 @@ function vModal() {
   const m = A.modal, d = A.d; if (!m) return null;
   if (m.type === 'pilihArah') return vPilihArah(m);
   if (m.type === 'confirm') return dlg(h('b', null, m.title), h('div', { class: 'note', style: 'font-size:13px' }, m.body), h('div', { class: 'grid2' }, btn('Batal', '', tutupModal), btn(m.label || 'Ya', m.danger ? 'dng' : 'pri', () => { A.modal = null; m.ok(); render(); })));
-  if (m.type === 'setujuiSemua') { const ring = P.ringkasSetujuiSemua(d.antrean.filter((k) => !k.deleted && k.status === 'baru')); return dlg(h('b', null, 'Setujui semua kartu lengkap?'), h('div', { style: 'font-size:13px' }, ring.jumlah + ' kartu · total ' + rp(ring.total) + '. Saldo akan berubah setelah disetujui.'), h('div', { class: 'note' }, 'Kartu tidak lengkap, bertanda duplikat, dan Autodebet tidak ikut.'), h('div', { class: 'grid2' }, btn('Batal', '', tutupModal), btn('Setujui semua', 'pri', () => { const list = P.layakSetujuiSemua(d.antrean.filter((k) => !k.deleted)); const dibuat = []; list.forEach((k) => { const r = P.setujuiKartu(k, ctx()); if (r.ok) { r.baris.forEach((b) => { b.device_id = dev(); }); d.transaksi.push(...r.baris); P.sebagianSetuju(k, r.transaksiId, ctx()); dibuat.push([k, r.transaksiId]); } }); A.modal = null; simpan(); toast(dibuat.length + ' kartu disetujui', () => aksiBaru(() => dibuat.forEach(([k, id]) => { P.tandaiHapus(d.transaksi, id, true, ctx()); k.status = 'baru'; }))); }))); }
+  if (m.type === 'setujuiSemua') {
+    const kon = konteksAnt(), tampil = d.antrean.filter((k) => !k.deleted && (m.ids || []).includes(k.id)), ring = P.ringkasSetujuiSemua(tampil, kon);
+    return dlg(h('b', null, 'Setujui semua kartu lengkap?'), h('div', { style: 'font-size:13px' }, ring.jumlah + ' kartu · total ' + rp(ring.total) + '. Saldo akan berubah setelah disetujui.'), h('div', { class: 'note' }, 'Hanya kartu di daftar yang sedang tampil. Kartu tidak lengkap, bertanda duplikat, dan Autodebet tidak ikut.'),
+      h('div', { class: 'grid2' }, btn('Batal', '', tutupModal), btn('Setujui semua', 'pri', () => {
+        const list = P.layakSetujuiSemua(d.antrean.filter((k) => !k.deleted && (m.ids || []).includes(k.id)), konteksAnt()), dibuat = [];
+        list.forEach((k) => { const r = P.setujuiKartu(k, ctx()); if (r.ok) { r.baris.forEach((b) => { b.device_id = dev(); }); d.transaksi.push(...r.baris); P.sebagianSetuju(k, r.transaksiId, ctx()); dibuat.push([k, r.transaksiId]); } });
+        A.modal = null; simpan(); toast(dibuat.length + ' kartu disetujui', () => aksiBaru(() => dibuat.forEach(([k, id]) => { P.tandaiHapus(d.transaksi, id, true, ctx()); k.status = 'baru'; })));
+      })));
+  }
   if (m.type === 'detailTrx') {
     const t = d.transaksi.find((x) => x.id === m.id); if (!t || t.deleted) { A.modal = null; return null; }
     const adm = d.transaksi.find((x) => !x.deleted && x.induk_id === t.id);
-    const baris = [['Jenis', t.jenis], ['Nominal', rp(t.nominal)], ['Tanggal', tglPanjang(P.tglWIB(t.tanggal)) + ' ' + t.tanggal.slice(11, 16)], ['Akun', t.jenis === 'transfer' ? akunNama(t.akun_id) + ' → ' + akunNama(t.akun_tujuan_id) : akunNama(t.akun_id)], t.kategori_id ? ['Kategori', katNama(t.kategori_id)] : null, t.tag ? ['Tag', t.tag] : null, t.keterangan ? ['Keterangan', t.keterangan] : null, t.catatan ? ['Catatan', t.catatan] : null, adm ? ['Biaya admin', rp(adm.nominal)] : null, t.saluran ? ['Saluran', t.saluran] : null, ['Asal', t.asal], ['ID', t.id]].filter(Boolean);
+    const baris = [['Jenis', t.jenis], ['Nominal', rp(t.nominal)], ['Tanggal', tglPanjang(P.tglWIB(t.tanggal)) + ' ' + t.tanggal.slice(11, 16)], ['Akun', t.jenis === 'transfer' ? akunNama(t.akun_id) + ' → ' + akunNama(t.akun_tujuan_id) : akunNama(t.akun_id)], t.kategori_id ? ['Kategori', katNama(t.kategori_id)] : null, t.tag ? ['Tag', t.tag] : null, t.keterangan ? ['Keterangan', t.keterangan] : null, P.merchantTransaksi(t, d.antrean) && P.merchantTransaksi(t, d.antrean) !== t.keterangan ? ['Merchant', P.merchantTransaksi(t, d.antrean)] : null, bagiCatatan(t.catatan).catatan ? ['Catatan', bagiCatatan(t.catatan).catatan] : null, adm ? ['Biaya admin', rp(adm.nominal)] : null, t.saluran ? ['Saluran', t.saluran] : null, ['Asal', t.asal], ['ID', t.id]].filter(Boolean);
     const bisaEdit = ['pengeluaran', 'pemasukan', 'transfer'].includes(t.jenis) && !t.induk_id;
     return dlg(h('div', { class: 'row' }, h('b', null, 'Detail transaksi'), btn('Tutup', '', tutupModal, { style: 'min-height:36px' })), baris.map(([k, v2]) => h('div', { class: 'row', style: 'font-size:12px;align-items:flex-start' }, h('span', { class: 'mut' }, k), h('span', { style: 'text-align:right;word-break:break-word' }, v2))),
-      h('div', { class: 'grid2' }, bisaEdit ? btn(t.struk_id && window.PFMS_STRUK ? 'Ubah struk' : 'Ubah', '', () => { if (t.struk_id && window.PFMS_STRUK) { window.PFMS_STRUK.bukaUbah(t.struk_id); return; } A.modal = null; A.q = qDariTrx(t); render(); }) : null, btn('Hapus', 'dng', () => bukaModal({ type: 'confirm', title: 'Hapus transaksi?', body: t.jenis === 'transfer' ? 'Transfer dan biaya adminnya ikut dihapus. Bisa diurungkan setelah ini.' : t.struk_id ? 'Semua baris dari struk ini ikut dihapus. Bisa diurungkan setelah ini.' : 'Saldo akan dihitung ulang. Bisa diurungkan setelah ini.', label: 'Hapus', danger: true, ok: () => { P.tandaiHapus(d.transaksi, t.id, true, ctx()); simpan(); toast('Transaksi dihapus', () => aksiBaru(() => P.tandaiHapus(d.transaksi, t.id, false, ctx()))); } }))));
+      h('div', { class: 'grid2' }, bisaEdit ? btn(t.struk_id && window.PFMS_STRUK ? 'Ubah struk' : 'Ubah', '', () => { if (t.struk_id && window.PFMS_STRUK) { window.PFMS_STRUK.bukaUbah(t.struk_id); return; } A.modal = null; A.q = qDariTrx(t); render(); }) : null, btn('Hapus', 'dng', () => bukaModal({ type: 'confirm', title: 'Hapus transaksi?', body: adm ? (t.jenis === 'transfer' ? 'Transfer' : 'Transaksi') + ' dan biaya adminnya ikut dihapus. Bisa diurungkan setelah ini.' : t.struk_id ? 'Semua baris dari struk ini ikut dihapus. Bisa diurungkan setelah ini.' : 'Saldo akan dihitung ulang. Bisa diurungkan setelah ini.', label: 'Hapus', danger: true, ok: () => { P.tandaiHapus(d.transaksi, t.id, true, ctx()); simpan(); toast('Transaksi dihapus', () => aksiBaru(() => P.tandaiHapus(d.transaksi, t.id, false, ctx()))); } }))));
   }
   if (m.type === 'pagu') {
     const k = d.kategori.find((x) => x.id === m.id), cur = P.paguBerlaku(d.anggaran, m.id, A.ym);
@@ -469,25 +514,59 @@ function vModal() {
   if (m.type === 'tagihanCC') {
     const t0 = today(); const ym = t0.slice(0, 7), cetakDefault = t0.slice(8) >= '18' ? ym + '-18' : P.tambahBulan(ym, -1) + '-18';
     m.f = m.f || { cetak: cetakDefault, tempo: P.tambahBulan(cetakDefault.slice(0, 7), 1) + '-04', nominal: '' };
-    const f = m.f, nominal = parseInt(f.nominal || '0', 10), usul = nominal ? P.nominalAutodebet(nominal, d.transaksi, 'akun_ccbca', f.cetak, f.tempo) : 0;
-    return dlg(h('b', null, 'Tagihan CC BCA'), h('div', { class: 'note' }, 'Dari email pengingat jatuh tempo. Kartu Autodebet muncul di Antrean; tidak ada saldo yang berubah sampai kamu menyetujuinya.'),
+    const f = m.f, nominal = parseInt(f.nominal || '0', 10), r = nominal ? P.buatTagihanManual({ cetak: f.cetak, tempo: f.tempo, nominal }, d.transaksi, ctx()) : null;
+    return dlg(h('b', null, 'Tagihan CC BCA'), h('div', { class: 'note' }, 'Dari email pengingat jatuh tempo. Hanya mencatat tagihannya (pengaman CC dan pengingat). Bayarnya manual lewat myBCA: transfernya muncul sebagai kartu dari email, jadi tidak ada kartu Autodebet.'),
       field('Tanggal cetak', h('input', { class: 'field', type: 'date', value: f.cetak, onchange: (e) => { f.cetak = e.target.value; render(); } })), field('Jatuh tempo', h('input', { class: 'field', type: 'date', value: f.tempo, onchange: (e) => { f.tempo = e.target.value; render(); } })),
       field('Nominal tagihan', h('input', { class: 'field', 'data-k': 'tagnom', inputmode: 'numeric', placeholder: 'Rp 0', value: f.nominal ? Number(f.nominal).toLocaleString('id-ID') : '', oninput: (e) => { f.nominal = e.target.value.replace(/\D/g, '').slice(0, 12); render(); } })),
-      nominal ? h('div', { class: usul ? 'note' : 'wrn' }, usul ? 'Nominal kartu Autodebet: ' + rp(usul) + ' (tagihan − pembayaran manual setelah tanggal cetak)' : 'Sudah terbayar penuh oleh pembayaran manual; tidak ada kartu.') : null,
+      r ? h('div', { class: r.sisa ? 'note' : 'wrn' }, r.sisa ? 'Belum dibayar: ' + rp(r.sisa) + ' (tagihan − pembayaran ke CC BCA setelah tanggal cetak)' : 'Sudah terbayar penuh oleh pembayaran ke CC BCA; tagihan dicatat lunas.') : null,
       h('div', { class: 'grid2' }, btn('Batal', '', tutupModal), btn('Simpan', 'pri', () => {
-        const ts = P.isoWIB(), tg = { id: P.buatId('tag'), created_at: ts, updated_at: ts, deleted: false, rev: 1, device_id: dev(), akun_id: 'akun_ccbca', tanggal_cetak: f.cetak, tanggal_jatuh_tempo: f.tempo, nominal_tagihan: nominal, sumber: 'manual', gmail_message_id: '', status: 'terbuka' };
-        if (d.antrean.some((k) => !k.deleted && k.template === 'terjadwal_autodebet' && k.jatuh_tempo === f.tempo && k.status === 'baru')) { toast('Sudah ada kartu Autodebet untuk jatuh tempo ini'); return; }
-        const kartu = P.buatKartuAutodebet(tg, d.transaksi, ctx()); if (kartu) { kartu.device_id = dev(); d.antrean.push(kartu); } else tg.status = 'lunas'; d.tagihan_kredit.push(tg);
-        A.modal = null; A.trxSeg = 'antrean'; A.tab = 'transaksi'; simpan(); toast(kartu ? 'Kartu Autodebet dibuat di Antrean' : 'Tagihan sudah lunas, tidak ada kartu');
+        if (d.tagihan_kredit.some((x) => !x.deleted && x.akun_id === 'akun_ccbca' && String(x.tanggal_cetak).slice(0, 10) === f.cetak)) { toast('Tagihan untuk tanggal cetak ini sudah dicatat'); return; }
+        const hasil = P.buatTagihanManual({ cetak: f.cetak, tempo: f.tempo, nominal }, d.transaksi, ctx()); hasil.tagihan.device_id = dev(); d.tagihan_kredit.push(hasil.tagihan);
+        A.modal = null; simpan(); toast(hasil.sisa ? 'Tagihan dicatat. Bayar lewat myBCA.' : 'Tagihan dicatat, sudah lunas.');
       }, { disabled: !(nominal > 0 && f.cetak && f.tempo && f.tempo > f.cetak) })));
+  }
+  // [pfms-v6 butir 7] tambah / ganti nama kategori
+  if (m.type === 'kategoriForm') {
+    const tambah = m.mode === 'tambah', k = tambah ? null : d.kategori.find((x) => x.id === m.id);
+    if (!tambah && !k) { A.modal = null; return null; }
+    if (m.val === undefined) m.val = tambah ? '' : k.nama;
+    if (tambah && !m.jenis) m.jenis = 'pengeluaran';
+    const galatNama = m.val.trim() ? P.galatNamaKategori(m.val, d.kategori, tambah ? m.jenis : k.jenis, tambah ? undefined : k.id) : '';
+    const simpanKat = () => {
+      const r = tambah ? P.tambahKategori(d.kategori, { nama: m.val, jenis: m.jenis }, ctx()) : P.gantiNamaKategori(d.kategori, k.id, m.val, ctx());
+      if (!r.ok) { m.galat = r.galat; render(); return; }
+      r.kategori.device_id = dev(); A.modal = null; simpan(); toast(tambah ? 'Kategori ' + r.kategori.nama + ' ditambahkan' : 'Nama kategori diganti');
+    };
+    return dlg(h('b', null, tambah ? 'Kategori baru' : 'Ganti nama · ' + k.nama),
+      tambah ? seg([['pengeluaran', 'Pengeluaran'], ['pemasukan', 'Pemasukan']], m.jenis, (v) => { m.jenis = v; m.galat = ''; render(); }) : null,
+      h('input', { class: 'field', 'data-k': 'katnama', maxlength: 30, placeholder: 'Nama kategori', value: m.val, oninput: (e) => { m.val = e.target.value; m.galat = ''; render(); } }),
+      galatNama || m.galat ? h('div', { class: 'err' }, galatNama || m.galat) : null,
+      tambah && m.jenis === 'pengeluaran' ? h('div', { class: 'note' }, 'Kategori baru tanpa pagu; atur pagunya di Dompet › Anggaran bila perlu.') : null,
+      h('div', { class: 'grid2' }, btn('Batal', '', tutupModal), btn('Simpan', 'pri', simpanKat, { disabled: !m.val.trim() || !!galatNama })));
   }
   return null;
 }
 
 // ---------- PENGATURAN & AI ----------
+function vKategori() {
+  const d = A.d, out = [h('div', { class: 'top' }, h('h1', null, 'Kategori'), btn('‹ Pengaturan', '', () => { A.page = 'pengaturan'; render(); }))];
+  out.push(card('', h('div', { class: 'note' }, 'Tambah, ganti nama, atau nonaktifkan kategori. Kategori nonaktif tidak muncul lagi di pilihan baru, tetapi transaksi dan anggaran lamanya tetap utuh. Kategori sistem (Biaya Admin, Aset…) terkunci.'), h('div', { class: 'grid2', style: 'margin-top:8px' }, btn('+ Pengeluaran', 'pri', () => bukaModal({ type: 'kategoriForm', mode: 'tambah', jenis: 'pengeluaran' })), btn('+ Pemasukan', 'ghost', () => bukaModal({ type: 'kategoriForm', mode: 'tambah', jenis: 'pemasukan' })))));
+  [['pengeluaran', 'Pengeluaran'], ['pemasukan', 'Sumber pemasukan']].forEach(([jenis, judul]) => {
+    const list = d.kategori.filter((k) => !k.deleted && k.jenis === jenis).sort((a, b) => (Number(a.urutan) || 0) - (Number(b.urutan) || 0));
+    out.push(h('div', { class: 'hd' }, judul));
+    list.forEach((k) => {
+      const ubah = P.bisaUbahKategori(k), bisaMati = P.bisaNonaktifKategori(k), mati = k.aktif === false;
+      out.push(card('', h('div', { class: 'row' }, h('span', { style: mati ? 'opacity:.6' : '' }, h('div', { class: 't' }, k.nama), h('div', { class: 's' }, k.sistem ? 'kategori sistem · terkunci' : mati ? 'nonaktif · riwayat tetap' : k.kelompok === 'investasi' ? 'dipakai Target' : 'aktif')),
+        ubah ? h('span', { class: 'row', style: 'gap:6px' }, btn('Ganti nama', '', () => bukaModal({ type: 'kategoriForm', mode: 'nama', id: k.id }), { style: 'min-height:40px' }),
+          mati || bisaMati ? btn(mati ? 'Aktifkan' : 'Nonaktifkan', '', () => aksiBaru(() => { const r = P.setAktifKategori(d.kategori, k.id, mati, ctx()); if (!r.ok) toast(r.galat); else { r.kategori.device_id = dev(); toast(k.nama + (mati ? ' diaktifkan' : ' dinonaktifkan')); } }), { style: 'min-height:40px' }) : null) : chip('terkunci', 'dash'))));
+    });
+  });
+  return out;
+}
 function vPengaturan() {
   const d = A.d, out = [h('div', { class: 'top' }, h('h1', null, 'Pengaturan'), btn('Tutup', '', () => { A.page = null; render(); }))];
   out.push(card('', h('b', null, 'Pengingat Sesuaikan saldo'), h('div', { class: 'note' }, 'Satu pengingat untuk semua akun. Akun disebut bila terakhir dicek lebih lama dari interval.'), h('div', { class: 'chips', style: 'margin-top:8px' }, [1, 3, 7, 14, 30].map((n) => h('button', { class: 'pick', 'aria-pressed': d.pengaturan.interval_pengingat_saldo_hari === n, onclick: () => aksiBaru(() => { d.pengaturan.interval_pengingat_saldo_hari = n; }) }, n + ' hari')))));
+  out.push(card('', h('div', { class: 'row' }, h('span', null, h('b', null, 'Kategori'), h('div', { class: 'note' }, 'Tambah, ganti nama, atau nonaktifkan kategori.')), btn('Atur', 'ghost', () => { A.page = 'kategori'; render(); }))));
   out.push(vSambungan());
   if (window.PFMS_STRUK) out.push(window.PFMS_STRUK.kartuGemini());
   out.push(card('', h('b', null, 'Cadangan data'), h('div', { class: 'note' }, sambunganAktif() ? 'Data juga ada di Google Sheets. Ekspor JSON tetap berguna sebagai cadangan terpisah. Memulihkan cadangan hanya bisa saat perangkat diputuskan dari Sheets.' : 'Data tersimpan di perangkat ini saja. Ekspor berkala, atau sambungkan ke Google Sheets di atas.'), h('div', { class: 'grid2', style: 'margin-top:8px' }, btn('Ekspor JSON', 'ghost', ekspor), btn('Impor JSON', '', () => { if (sambunganAktif()) { toast('Putuskan perangkat dulu (Sambungan) sebelum memulihkan cadangan.'); return; } document.getElementById('impor').click(); }))));
@@ -619,7 +698,7 @@ function ekspor() {
 }
 function impor(file) {
   const fr = new FileReader();
-  fr.onload = () => { try { const j = JSON.parse(fr.result); if (!j || j.versi !== 1 || !Array.isArray(j.akun) || !Array.isArray(j.transaksi) || !Array.isArray(j.kategori)) throw new Error('format'); bukaModal({ type: 'confirm', title: 'Ganti data dengan cadangan ini?', body: j.transaksi.length + ' transaksi, ' + j.akun.length + ' akun. Data di perangkat ini akan ditimpa.', label: 'Ganti', ok: () => { j.device_id = j.device_id || A.d.device_id; A.d = j; simpan(); toast('Cadangan dipulihkan'); } }); } catch (e) { toast('File bukan cadangan PFMS yang valid'); } };
+  fr.onload = () => { try { const j = JSON.parse(fr.result); if (!j || j.versi !== 1 || !Array.isArray(j.akun) || !Array.isArray(j.transaksi) || !Array.isArray(j.kategori)) throw new Error('format'); bukaModal({ type: 'confirm', title: 'Ganti data dengan cadangan ini?', body: j.transaksi.length + ' transaksi, ' + j.akun.length + ' akun. Data di perangkat ini akan ditimpa.', label: 'Ganti', ok: () => { j.device_id = j.device_id || A.d.device_id; A.d = j; P.lengkapiDataAwal(A.d, Date.now()); simpan(); toast('Cadangan dipulihkan'); } }); } catch (e) { toast('File bukan cadangan PFMS yang valid'); } };
   fr.readAsText(file);
 }
 function vAI() { return [h('div', { class: 'top' }, h('h1', null, 'AI & Evaluasi')), card('ai', h('b', null, 'Belum dibangun'), h('div', { class: 'note', style: 'color:#B7A9DD' }, 'Evaluasi, Chat AI, dan Saran pagu masuk Tahap 3 butir 5. AI hanya menjelaskan dan tidak pernah mengubah transaksi atau saldo.'))]; }
@@ -628,7 +707,7 @@ function vAI() { return [h('div', { class: 'top' }, h('h1', null, 'AI & Evaluasi
 const TABS = [['dashboard', 'Dashboard'], ['transaksi', 'Transaksi'], ['dompet', 'Dompet'], ['ai', 'AI & Evaluasi']];
 function vApp() {
   let isi;
-  if (A.page === 'pengaturan') isi = vPengaturan(); else if (A.page === 'konflik') isi = vKonflik(); else isi = A.tab === 'dashboard' ? vDashboard() : A.tab === 'transaksi' ? vTransaksi() : A.tab === 'dompet' ? vDompet() : vAI();
+  if (A.page === 'pengaturan') isi = vPengaturan(); else if (A.page === 'kategori') isi = vKategori(); else if (A.page === 'konflik') isi = vKonflik(); else isi = A.tab === 'dashboard' ? vDashboard() : A.tab === 'transaksi' ? vTransaksi() : A.tab === 'dompet' ? vDompet() : vAI();
   const go = (t) => { A.tab = t; A.page = null; A.akunId = null; render(); window.scrollTo(0, 0); };
   const nav = h('nav', { class: 'nav', 'aria-label': 'Navigasi utama' }, [0, 1].map((i) => h('button', { 'aria-current': A.tab === TABS[i][0] && !A.page ? 'page' : null, onclick: () => go(TABS[i][0]) }, TABS[i][1])), h('button', { class: 'plus', 'aria-label': 'Quick Input', onclick: () => openQuick('pengeluaran') }, '+'), [2, 3].map((i) => h('button', { 'aria-current': A.tab === TABS[i][0] && !A.page ? 'page' : null, onclick: () => go(TABS[i][0]) }, TABS[i][1])));
   const side = h('aside', { class: 'side' }, h('h2', null, 'PFMS'), h('button', { class: 'btn pri', onclick: () => openQuick('pengeluaran') }, '+ Quick Input'), TABS.map(([k, t]) => h('button', { 'aria-current': A.tab === k && !A.page ? 'page' : null, onclick: () => go(k) }, t)), h('button', { onclick: () => { A.page = 'pengaturan'; render(); } }, 'Pengaturan'));
@@ -652,6 +731,7 @@ function pasangSinkron() {
   Sinkron = M.buat({
     P, SYNC: window.SYNC, ambilData: () => A.d, gantiData: (d) => { A.d = d; },
     kirim: M.kirimHttp, simpan: simpanPenuh, tampil: () => render(),
+    migrasi: (d) => P.lengkapiDataAwal(d, Date.now()), // akun Piutang & kategori Saweran: ditambah SETELAH tarik agar tidak dobel/menimpa
     peringatkan: (ids) => toast('Transaksi dari perangkat lain bertanggal sebelum penyesuaian saldo di ' + ids.map(akunNama).join(', ') + '. Pertimbangkan Sesuaikan ulang.'),
   });
   window.__Sinkron = Sinkron;
@@ -681,6 +761,9 @@ async function init() {
   document.getElementById('impor').addEventListener('change', (e) => { if (e.target.files[0]) impor(e.target.files[0]); e.target.value = ''; });
   render();
   if (Sinkron) { const sm = await Store.ambil('sambungan'), sy = await Store.ambil('sync'); if (Sinkron.pulihkan({ sambungan: sm, store: sy })) { Sinkron.setelahUbah(); Sinkron.sinkronSekarang(); render(); } }
+  // [pfms-v6] Data lama belum punya akun Piutang / kategori Saweran. Tanpa sambungan: tambah sekarang (idempotent, ID tetap).
+  // Tersambung: ditambah setelah tarik berikutnya (hook migrasi di sinkron.js), supaya tidak menimpa edit dari perangkat lain.
+  if (!sambunganAktif() && P.lengkapiDataAwal(A.d, Date.now())) { simpan(); render(); }
   if ('serviceWorker' in navigator && /^https?:$/.test(location.protocol) && !window.__NOSW) navigator.serviceWorker.register('sw.js').catch(() => {});
 }
 init();

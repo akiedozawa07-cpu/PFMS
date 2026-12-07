@@ -41,6 +41,8 @@
     ['akun_dana', 'DANA', 'likuid', 'ewallet', false], ['akun_cash', 'Cash', 'likuid', 'tunai', false],
     ['akun_ccbca', 'CC BCA', 'kredit', 'cc', true], ['akun_spaylater', 'Shopee PayLater', 'kredit', 'paylater', false],
     ['akun_gopaylater', 'GoPay Later', 'kredit', 'paylater', false],
+    // Piutang (uang yang dipinjamkan): bukan likuid, bukan kredit. Tidak ikut Total saldo / tagihan kredit; hanya jadi asal/tujuan Transfer.
+    ['akun_piutang', 'Piutang', 'piutang', 'piutang', false],
   ];
   const KATEGORI_AWAL = [
     ['kat_konsumsi', 'Konsumsi', 'pengeluaran', 'ber_pagu', false, 'makan,makanan,nasi,warteg,lauk,sembako,belanja,groceries,indomaret,alfamart,sarapan,bakso,soto'],
@@ -56,6 +58,8 @@
     ['sum_klien', 'Klien/Proyek', 'pemasukan', 'sumber', false, 'klien,proyek,fee,honor,termin'],
     ['sum_bunga', 'Bunga', 'pemasukan', 'sumber', false, 'bunga'],
     ['sum_lainnya', 'Lainnya', 'pemasukan', 'sumber', false, ''],
+    // Saweran = transfer ke teman/pengurus. Tanpa pagu awal (sengaja tidak ada di PAGU_ASUMSI).
+    ['kat_saweran', 'Saweran', 'pengeluaran', 'ber_pagu', false, 'saweran,sumbangan'],
   ];
   const PAGU_ASUMSI = { kat_konsumsi: 2000000, kat_rokok: 600000, kat_ngopi: 500000, kat_transportasi: 750000, kat_tagihan: 500000, kat_lainlain: 500000, kat_investasi: 500000 };
 
@@ -71,6 +75,24 @@
       anggaran: Object.keys(PAGU_ASUMSI).map((k) => Object.assign(base('ang_' + k), { kategori_id: k, berlaku_mulai: bulan, pagu: PAGU_ASUMSI[k], sumber_pagu: 'asumsi', saran_id: '' })),
       pengaturan: { akun_default: 'akun_bca', ambang_waspada: 0.7, rasio_pengaman_cc: 1.5, interval_pengingat_saldo_hari: 7, kelipatan_saran: 50000, min_hari_saran: 28 },
     };
+  }
+
+  /**
+   * Migrasi ringan (pfms-v6): tambahkan akun/kategori bawaan yang baru (ID tetap, jadi aman dibuat di tiap perangkat dan
+   * tidak dobel di Sheets). Idempotent. Perangkat yang tersambung memanggilnya SETELAH menarik data dari Sheets, supaya
+   * baris yang sudah diubah di perangkat lain (mis. Saweran diganti nama) tidak tertimpa. Hasil: jumlah baris ditambahkan.
+   */
+  const ID_BAWAAN_BARU = ['akun_piutang', 'kat_saweran'];
+  function lengkapiDataAwal(d, now) {
+    const awal = dataAwal(now); let n = 0;
+    for (const sheet of ['akun', 'kategori']) {
+      if (!Array.isArray(d[sheet])) d[sheet] = [];
+      for (const r of awal[sheet]) {
+        if (!ID_BAWAAN_BARU.includes(r.id) || d[sheet].some((x) => x.id === r.id)) continue;
+        r.device_id = d.device_id || ''; d[sheet].push(r); n++;
+      }
+    }
+    return n;
   }
 
   // ---------- Saldo ----------
@@ -89,12 +111,13 @@
     return s;
   }
   function ringkasSaldo(akunList, transaksi, sampai) {
-    let totalLikuid = 0, tagihanKredit = 0; const perAkun = {};
+    let totalLikuid = 0, tagihanKredit = 0, totalPiutang = 0; const perAkun = {};
     for (const a of hidup(akunList).filter((x) => x.aktif !== false)) {
       const s = saldoAkun(a, transaksi, sampai); perAkun[a.id] = s;
-      if (a.tipe === 'likuid') totalLikuid += s; else if (a.tipe === 'kredit') tagihanKredit += Math.max(0, -s);
+      // Piutang sengaja tidak masuk Total saldo maupun tagihan kredit; dilaporkan terpisah.
+      if (a.tipe === 'likuid') totalLikuid += s; else if (a.tipe === 'kredit') tagihanKredit += Math.max(0, -s); else if (a.tipe === 'piutang') totalPiutang += s;
     }
-    return { totalLikuid, tagihanKredit, perAkun };
+    return { totalLikuid, tagihanKredit, totalPiutang, perAkun };
   }
   /** Pengaman CC: peringatan bila total likuid < rasio × tagihan berjalan CC BCA. */
   function pengamanCC(ringkas, rasio) {
@@ -111,6 +134,7 @@
     if (t.jenis === 'penyesuaian') { if (t.nominal === 0) galat.push('Selisih 0 tidak membuat baris.'); }
     else if (!(t.nominal > 0)) galat.push('Nominal harus lebih dari 0.');
     if (!t.akun_id || !akun(t.akun_id)) galat.push('Pilih akun.');
+    else if (akun(t.akun_id).tipe === 'piutang' && t.jenis !== 'transfer' && t.jenis !== 'penyesuaian') galat.push('Akun Piutang hanya untuk Transfer.');
     if (t.jenis === 'pengeluaran' && !t.kategori_id) galat.push('Pilih kategori.');
     if (t.jenis === 'pemasukan') { if (!t.kategori_id) galat.push('Pilih sumber.'); if (t.tag !== 'H' && t.tag !== 'S') galat.push('Tag harus H atau S.'); }
     if (t.jenis === 'transfer') {
@@ -193,7 +217,7 @@
     const belumFinal = hidup(st.antrean).some((k) => k.status === 'baru' && bulanWIB(k.tanggal_transaksi || k.diterima_at || hari) === ym);
     const ambang = (st.pengaturan && st.pengaturan.ambang_waspada) || 0.7;
     const baris = [];
-    for (const k of hidup(st.kategori).filter((x) => x.jenis === 'pengeluaran' && x.aktif !== false)) {
+    for (const k of hidup(st.kategori).filter((x) => x.jenis === 'pengeluaran' && (x.aktif !== false || (terpakai[x.id] || 0) !== 0))) { // nonaktif tetap tampil bila ada pemakaian di bulan itu (riwayat tetap)
       const p = paguBerlaku(st.anggaran, k.id, ym); const t = Math.max(0, terpakai[k.id] || 0);
       const r = { kategori_id: k.id, nama: k.nama, kelompok: k.kelompok, terpakai: t, pagu: p ? p.pagu : null, sumber_pagu: p ? p.sumber_pagu : '' };
       if (k.kelompok === 'ber_pagu' && p) {
@@ -281,16 +305,91 @@
     return { id: buatId('ant', ctx && ctx.now), created_at: ts, updated_at: ts, deleted: false, rev: 1, device_id: '', template: 'terjadwal_autodebet', status: 'baru', jenis: 'transfer', nominal, biaya_admin: 0, akun_id: 'akun_bca', akun_tujuan_id: tg.akun_id, kategori_id: '', keterangan: 'Autodebet CC BCA', tanggal_transaksi: tg.tanggal_jatuh_tempo + 'T12:00:00+07:00', jatuh_tempo: tg.tanggal_jatuh_tempo, kurang: [], tanda_duplikat: '', duplikat_dengan_id: '', transaksi_id: '', metode_baca: 'terjadwal', catatan: tg.sumber === 'perkiraan' ? 'Perkiraan' : '', tagihan_id: tg.id };
   }
 
+  // ---------- Ubah transaksi (induk + baris terhubung) ----------
+  /**
+   * Terapkan hasil "Ubah" ke transaksi `id` dan baris terhubungnya (induk_id = id).
+   * Transfer: baris Biaya Admin mengikuti nominal biaya yang diisi (dibuat/diubah/dihapus).
+   * Pengeluaran ber-Biaya Admin (dari kartu email): baris admin mengikuti AKUN dan TANGGAL induknya; nominalnya tetap.
+   * Kolom yang tidak ada di `in` (merchant di catatan, bukti_email_ids, asal, antrean_id, ref_*) tidak disentuh.
+   * in: { nominal, tanggal (ISO), akun_id, keterangan, catatan, kategori_id?, tag?, akun_tujuan_id?, saluran?, biaya_admin? }
+   */
+  function terapkanUbah(transaksi, id, inp, ctx) {
+    const t = transaksi.find((x) => x.id === id); if (!t) return { ok: false, galat: ['Transaksi tidak ditemukan.'] };
+    const ts = isoWIB(ctx && ctx.now), dv = (ctx && ctx.device_id) || t.device_id || '';
+    Object.assign(t, { nominal: inp.nominal, tanggal: inp.tanggal, akun_id: inp.akun_id, keterangan: inp.keterangan, catatan: inp.catatan, updated_at: ts, rev: (t.rev || 1) + 1, device_id: dv });
+    if (t.jenis === 'pengeluaran' && inp.kategori_id !== undefined) t.kategori_id = inp.kategori_id;
+    if (t.jenis === 'pemasukan') { if (inp.kategori_id !== undefined) t.kategori_id = inp.kategori_id; if (inp.tag !== undefined) t.tag = inp.tag; }
+    const anak = transaksi.filter((x) => x.induk_id === t.id);
+    const sentuh = (x, ubah) => Object.assign(x, ubah, { updated_at: ts, rev: (x.rev || 1) + 1, device_id: dv });
+    if (t.jenis === 'transfer') {
+      t.akun_tujuan_id = inp.akun_tujuan_id; t.saluran = inp.saluran || '';
+      const adm = anak[0], na = Number(inp.biaya_admin) || 0;
+      if (adm && na > 0) sentuh(adm, { nominal: na, akun_id: t.akun_id, tanggal: t.tanggal, deleted: false });
+      else if (adm) sentuh(adm, { deleted: true });
+      else if (na > 0) transaksi.push(barisTransaksi({ jenis: 'pengeluaran', tanggal: t.tanggal, nominal: na, akun_id: t.akun_id, kategori_id: 'kat_biayaadmin', keterangan: 'Biaya admin', induk_id: t.id, asal: t.asal, device_id: dv }, ctx || {}));
+    } else {
+      // Baris admin (juga yang sudah terhapus, supaya Urungkan hapus tidak menghidupkan baris lama dengan akun/tanggal usang).
+      anak.forEach((adm) => sentuh(adm, { akun_id: t.akun_id, tanggal: t.tanggal }));
+    }
+    return { ok: true, ids: [t.id].concat(anak.map((x) => x.id)) };
+  }
+
+  /**
+   * [pfms-v6 butir 1] Tagihan CC BCA dibayar sendiri lewat myBCA, bukan autodebet: mencatat tagihan HANYA menulis baris
+   * Tagihan_Kredit (tanpa kartu Autodebet). `sisa` = tagihan − transfer manual ke CC BCA setelah tanggal cetak s/d jatuh tempo.
+   */
+  function buatTagihanManual(f, transaksi, ctx) {
+    const sisa = nominalAutodebet(f.nominal, transaksi, 'akun_ccbca', f.cetak, f.tempo), ts = isoWIB(ctx && ctx.now);
+    return { sisa, tagihan: { id: buatId('tag', ctx && ctx.now), created_at: ts, updated_at: ts, deleted: false, rev: 1, device_id: (ctx && ctx.device_id) || '', akun_id: 'akun_ccbca', tanggal_cetak: f.cetak, tanggal_jatuh_tempo: f.tempo, nominal_tagihan: f.nominal, sumber: 'manual', gmail_message_id: '', status: sisa > 0 ? 'terbuka' : 'lunas' } };
+  }
+  /** Kartu Autodebet lama yang masih menunggu (dibuat sebelum pfms-v6). Tidak dihapus otomatis; hanya dilaporkan. */
+  const kartuAutodebetMenunggu = (antrean) => (antrean || []).filter((k) => !k.deleted && k.status === 'baru' && jenisKartu(k));
+
   // ---------- Antrean ----------
   const jenisKartu = (k) => k.template === 'terjadwal_autodebet';
-  function kurangKartu(k) {
+  const normKet = (s) => String(s || '').toUpperCase().replace(/[^A-Z0-9]+/g, ' ').trim();
+  /** Nama merchant/penerima dari email (tetap, walau judul kartu diganti keterangan buatan pengguna). */
+  const merchantKartu = (k) => (k && (k.nama_penerima || k.keterangan)) || '';
+  const AWAL_CATATAN_MERCHANT = 'Merchant: ';
+  /**
+   * Merchant sebuah transaksi: dari kartu Antrean asalnya (antrean_id → nama_penerima); bila tidak ada, dari catatan
+   * "Merchant: …"; bila tidak ada juga, keterangannya (transaksi manual / dari sebelum pfms-v6).
+   */
+  function merchantTransaksi(t, antrean) {
+    if (t.antrean_id) { const q = (antrean || []).find((x) => x.id === t.antrean_id); if (q && q.nama_penerima) return q.nama_penerima; }
+    const m = /^Merchant: (.+)$/m.exec(String(t.catatan || '')); if (m) return m[1].trim();
+    return t.keterangan || '';
+  }
+  /** Catatan Transaksi dari kartu: nama merchant disimpan bila berbeda dari keterangan (judul) yang dipilih pengguna. */
+  function catatanMerchant(k) {
+    const m = String(k.nama_penerima || '').trim();
+    return m && String(k.keterangan || '').trim() && normKet(m) !== normKet(k.keterangan) ? AWAL_CATATAN_MERCHANT + m : '';
+  }
+  /**
+   * `konteks` (opsional) = { transaksi, antrean }: refund yang belanja asalnya ketemu tidak perlu dipilihkan kategorinya.
+   */
+  function kurangKartu(k, konteks) {
     const m = [];
     if (!(k.nominal > 0)) m.push('nominal'); if (!k.akun_id) m.push('akun');
-    // Refund: kategori diwarisi dari belanja asal oleh pembaca email; bila tidak ketemu, dipilih di kartu (spek 4.5).
-    if ((k.jenis === 'pengeluaran' || k.jenis === 'refund') && !k.kategori_id) m.push('kategori');
+    // Refund: kategori diwarisi dari belanja asal (spek 4.5); bila tidak ketemu, dipilih di kartu.
+    if (k.jenis === 'pengeluaran' && !k.kategori_id) m.push('kategori');
+    if (k.jenis === 'refund' && !k.kategori_id && !(konteks && cariBelanjaAsal(k, konteks.transaksi, konteks.antrean))) m.push('kategori');
     if (k.jenis === 'transfer' && !k.akun_tujuan_id) m.push('akun_tujuan');
     if (k.jenis === 'pemasukan' && (!k.kategori_id || !k.tag)) m.push(!k.kategori_id ? 'sumber' : 'tag');
     return m;
+  }
+  const JENDELA_REFUND_HARI = 60; // [ASUMSI spek 4.5]
+  /**
+   * Belanja asal sebuah kartu Refund: Pengeluaran hidup, akun sama, nominal sama, ≤ 60 hari sebelum refund,
+   * merchant sama (nama merchant email, bukan keterangan buatan), belum punya refund lain. Yang paling baru menang.
+   */
+  function cariBelanjaAsal(k, transaksi, antrean) {
+    const n = normKet(merchantKartu(k)), w = Date.parse(k.tanggal_transaksi);
+    if (!n || !(k.nominal > 0) || isNaN(w)) return null;
+    const sudah = new Set((transaksi || []).filter((r) => !r.deleted && r.jenis === 'refund' && r.refund_dari_id).map((r) => r.refund_dari_id));
+    return (transaksi || []).filter((t) => !t.deleted && t.jenis === 'pengeluaran' && t.kategori_id && t.akun_id === k.akun_id && t.nominal === k.nominal && !sudah.has(t.id)
+      && Date.parse(t.tanggal) <= w && w - Date.parse(t.tanggal) <= JENDELA_REFUND_HARI * 86400000 && normKet(merchantTransaksi(t, antrean)) === n)
+      .sort((a, b) => Date.parse(b.tanggal) - Date.parse(a.tanggal))[0] || null;
   }
   /**
    * Kartu email boleh dipindah antara Pengeluaran dan Transfer (mis. transfer myBCA/Flip ke rekening sendiri).
@@ -310,13 +409,36 @@
     k.kurang = kurangKartu(k); k.updated_at = isoWIB(ctx && ctx.now); k.rev = (k.rev || 1) + 1;
     return true;
   }
-  const normKet = (s) => String(s || '').toUpperCase().replace(/[^A-Z0-9]+/g, ' ').trim();
-  /** Kartu Pengeluaran lain yang masih menunggu, berketerangan (merchant/penerima) sama, dan belum berkategori. */
+  /**
+   * Ubah keterangan, nominal, dan/atau tanggal kartu. `in` = { keterangan?, nominal?, tanggal? ('YYYY-MM-DD') }.
+   * Nama merchant dari email diamankan di nama_penerima sebelum keterangan diganti. Jam kartu dipertahankan.
+   */
+  function ubahKartu(k, inp, ctx) {
+    const galat = [], hari = tglWIB((ctx && ctx.now) || Date.now());
+    if (k.status !== 'baru') return { ok: false, galat: ['Kartu sudah diputuskan.'] };
+    if (inp.nominal !== undefined && !(Number.isInteger(inp.nominal) && inp.nominal > 0)) galat.push('Nominal harus bilangan bulat lebih dari 0.');
+    if (inp.tanggal !== undefined && (!/^\d{4}-\d{2}-\d{2}$/.test(inp.tanggal) || isNaN(Date.parse(inp.tanggal)))) galat.push('Tanggal tidak valid.');
+    else if (inp.tanggal !== undefined && inp.tanggal > hari) galat.push('Tanggal tidak boleh di masa depan.');
+    if (galat.length) return { ok: false, galat };
+    if (inp.keterangan !== undefined) {
+      const baru = String(inp.keterangan).trim().slice(0, 120);
+      if (!k.nama_penerima && k.keterangan) k.nama_penerima = k.keterangan; // simpan merchant dari email sebelum judul diganti
+      k.keterangan = baru;
+    }
+    if (inp.nominal !== undefined) k.nominal = inp.nominal;
+    if (inp.tanggal !== undefined && inp.tanggal !== tglWIB(k.tanggal_transaksi || inp.tanggal)) {
+      const jam = /T\d{2}:\d{2}:\d{2}[+-]\d{2}:\d{2}$/.test(String(k.tanggal_transaksi || '')) ? String(k.tanggal_transaksi).slice(10) : 'T12:00:00+07:00';
+      k.tanggal_transaksi = inp.tanggal + jam;
+    }
+    k.kurang = kurangKartu(k); k.updated_at = isoWIB(ctx && ctx.now); k.rev = (k.rev || 1) + 1;
+    return { ok: true };
+  }
+  /** Kartu Pengeluaran lain yang masih menunggu, bermerchant (nama dari email) sama, dan belum berkategori. */
   function kartuSerupa(k, antrean) {
-    const n = normKet(k.keterangan);
+    const n = normKet(merchantKartu(k));
     if (!n || k.jenis !== 'pengeluaran') return [];
     return (antrean || []).filter((x) => x !== k && x.id !== k.id && !x.deleted && x.status === 'baru' && !jenisKartu(x)
-      && x.jenis === 'pengeluaran' && !x.kategori_id && normKet(x.keterangan) === n);
+      && x.jenis === 'pengeluaran' && !x.kategori_id && normKet(merchantKartu(x)) === n);
   }
   /** Terapkan kategori kartu k ke kartu serupa. Hasil: jumlah kartu yang diubah. */
   function terapkanKategoriSerupa(k, antrean, ctx) {
@@ -326,24 +448,38 @@
     return daftar.length;
   }
   /** Satu ketuk: hanya kartu lengkap, tanpa tanda duplikat, bukan terjadwal. */
-  function bisaSetujuSatuKetuk(k) { return k.status === 'baru' && kurangKartu(k).length === 0 && !k.tanda_duplikat && !jenisKartu(k) && k.template !== 'terjadwal'; }
-  function layakSetujuiSemua(kartu) { return kartu.filter((k) => !k.deleted && bisaSetujuSatuKetuk(k)); }
-  function ringkasSetujuiSemua(kartu) { const l = layakSetujuiSemua(kartu); return { jumlah: l.length, total: l.reduce((s, k) => s + k.nominal, 0) }; }
-  /** Kartu -> baris transaksi (transfer dapat admin). Autodebet wajib opsi.konfirmasiTerdebet === true. */
+  function bisaSetujuSatuKetuk(k, konteks) { return k.status === 'baru' && kurangKartu(k, konteks).length === 0 && !k.tanda_duplikat && !jenisKartu(k) && k.template !== 'terjadwal'; }
+  function layakSetujuiSemua(kartu, konteks) { return kartu.filter((k) => !k.deleted && bisaSetujuSatuKetuk(k, konteks)); }
+  function ringkasSetujuiSemua(kartu, konteks) { const l = layakSetujuiSemua(kartu, konteks); return { jumlah: l.length, total: l.reduce((s, k) => s + k.nominal, 0) }; }
+  /** Bukti email kartu lain yang digabung ke kartu ini (status "digabung", duplikat_dengan_id = id kartu ini). */
+  function buktiGabungan(k, antrean) {
+    const ids = [];
+    (antrean || []).forEach((x) => { if (!x.deleted && x.status === 'digabung' && x.duplikat_dengan_id === k.id) { const b = x.gmail_message_id || x.id; if (!ids.includes(b)) ids.push(b); } });
+    return ids;
+  }
+  /**
+   * Kartu -> baris transaksi (transfer dapat admin). Autodebet wajib opsi.konfirmasiTerdebet === true.
+   * ctx.antrean (daftar kartu) → bukti kartu yang sudah digabung ikut masuk; ctx.transaksi → refund ditautkan ke belanja asal.
+   */
   function setujuiKartu(k, ctx, opsi) {
     opsi = opsi || {};
     if (k.status !== 'baru') return { ok: false, galat: ['Kartu sudah diputuskan.'] };
-    const kurang = kurangKartu(k); if (kurang.length) return { ok: false, galat: ['Lengkapi dulu: ' + kurang.join(', ')] };
+    const konteks = { transaksi: ctx && ctx.transaksi, antrean: ctx && ctx.antrean };
+    const kurang = kurangKartu(k, konteks); if (kurang.length) return { ok: false, galat: ['Lengkapi dulu: ' + kurang.join(', ')] };
     if (jenisKartu(k) && opsi.konfirmasiTerdebet !== true) return { ok: false, galat: ['Konfirmasi dulu bahwa saldo BCA sudah berkurang.'], perluKonfirmasi: true };
     if (k.tanda_duplikat && !opsi.tetapCatat) return { ok: false, galat: ['Kartu bertanda mungkin duplikat: pilih Gabung atau Tetap catat.'] };
     const asal = jenisKartu(k) ? 'terjadwal' : 'email';
+    // Judul transaksi = keterangan pengguna (bila kosong: merchant); merchant dari email disimpan di catatan bila berbeda.
+    const ket = k.keterangan || k.nama_penerima || '', catatan = catatanMerchant(k);
     let baris;
     if (k.jenis === 'transfer') {
-      const r = buatTransfer({ tanggal: k.tanggal_transaksi, nominal: k.nominal, akun_id: k.akun_id, akun_tujuan_id: k.akun_tujuan_id, biaya_admin: k.biaya_admin || 0, keterangan: k.keterangan, asal }, ctx);
+      const r = buatTransfer({ tanggal: k.tanggal_transaksi, nominal: k.nominal, akun_id: k.akun_id, akun_tujuan_id: k.akun_tujuan_id, biaya_admin: k.biaya_admin || 0, keterangan: ket, catatan, asal }, ctx);
       if (!r.ok) return r; baris = r.baris;
     } else {
       const v = validasiTransaksi({ jenis: k.jenis, nominal: k.nominal, akun_id: k.akun_id, kategori_id: k.kategori_id, tag: k.tag }, ctx.akunList); if (!v.ok) return { ok: false, galat: v.galat };
-      baris = [barisTransaksi({ jenis: k.jenis, tanggal: k.tanggal_transaksi, nominal: k.nominal, akun_id: k.akun_id, kategori_id: k.kategori_id, tag: k.jenis === 'pemasukan' ? k.tag : '', keterangan: k.keterangan || '', asal, ref_no: k.ref_no || '', ref_kunci: k.ref_kunci || '' }, ctx)];
+      const asalBelanja = k.jenis === 'refund' ? cariBelanjaAsal(k, konteks.transaksi, konteks.antrean) : null;
+      baris = [barisTransaksi({ jenis: k.jenis, tanggal: k.tanggal_transaksi, nominal: k.nominal, akun_id: k.akun_id, kategori_id: asalBelanja ? asalBelanja.kategori_id : k.kategori_id, tag: k.jenis === 'pemasukan' ? k.tag : '', keterangan: ket, catatan, asal, ref_no: k.ref_no || '', ref_kunci: k.ref_kunci || '',
+        refund_dari_id: asalBelanja ? asalBelanja.id : '', tidak_rutin: asalBelanja ? !!asalBelanja.tidak_rutin : false }, ctx)];
       // Biaya admin di email Pengeluaran (mis. BI FAST ke orang lain, Shopee digital) → baris Biaya Admin terhubung, seperti transfer.
       const adm = Number(k.biaya_admin) || 0;
       if (k.jenis === 'pengeluaran' && adm > 0) {
@@ -352,10 +488,75 @@
       }
     }
     baris.forEach((b) => { b.antrean_id = k.id; });
+    // Kartu yang digabung ke kartu ini sebelum disetujui: buktinya ikut masuk ke transaksinya.
+    const bukti = buktiGabungan(k, ctx && ctx.antrean); if (bukti.length) baris[0].bukti_email_ids = bukti.join(',');
     return { ok: true, baris, statusKartu: 'disetujui', transaksiId: baris[0].id };
   }
   function sebagianSetuju(k, transaksiId, ctx) { k.status = 'disetujui'; k.transaksi_id = transaksiId; k.updated_at = isoWIB(ctx && ctx.now); k.rev = (k.rev || 1) + 1; }
   function abaikanKartu(k, abaikan, ctx) { k.status = abaikan ? 'diabaikan' : 'baru'; k.updated_at = isoWIB(ctx && ctx.now); k.rev = (k.rev || 1) + 1; }
+
+  // ---------- Urut & saring Antrean ----------
+  const SUMBER_TEMPLATE = { mybca_itj: 'myBCA', bca_tarik_tunai: 'myBCA', bca_setor_tunai: 'myBCA', cc_bca_trx: 'CC BCA', cc_bca_reversal: 'CC BCA',
+    livin_bayar: 'Livin', livin_transfer: 'Livin', livin_topup: 'Livin', livin_topup_emoney: 'Livin', livin_pembelian: 'Livin',
+    shopee_digital: 'Shopee digital', google_play: 'Google Play', gojek_langganan: 'Gojek', gopaylater_bayar: 'GoPay Later', terjadwal_autodebet: 'Terjadwal' };
+  const sumberKartu = (k) => SUMBER_TEMPLATE[k.template] || 'Lainnya';
+  /** Daftar sumber yang ada di antrean menunggu + jumlah kartunya (untuk chip saringan). */
+  function ringkasSumber(antrean) {
+    const m = {};
+    (antrean || []).filter((k) => !k.deleted && k.status === 'baru').forEach((k) => { const s = sumberKartu(k); m[s] = (m[s] || 0) + 1; });
+    return Object.keys(m).sort((a, b) => m[b] - m[a] || a.localeCompare(b)).map((s) => ({ sumber: s, jumlah: m[s] }));
+  }
+  const waktuKartu = (k) => { const w = Date.parse(k.tanggal_transaksi || k.diterima_at || ''); return isNaN(w) ? 0 : w; };
+  /**
+   * Kartu menunggu, diurut dan disaring. opsi: { urut: 'terbaru' | 'terbesar', sumber: '' | nama sumber,
+   * saring: '' | 'belum_lengkap' | 'duplikat' }. Kartu Autodebet (terjadwal) selalu di bawah.
+   */
+  function daftarAntrean(antrean, opsi, konteks) {
+    opsi = opsi || {};
+    let l = (antrean || []).filter((k) => !k.deleted && k.status === 'baru');
+    if (opsi.sumber) l = l.filter((k) => sumberKartu(k) === opsi.sumber);
+    if (opsi.saring === 'belum_lengkap') l = l.filter((k) => kurangKartu(k, konteks).length > 0);
+    else if (opsi.saring === 'duplikat') l = l.filter((k) => !!k.tanda_duplikat);
+    const kunci = opsi.urut === 'terbesar' ? (a, b) => (Number(b.nominal) || 0) - (Number(a.nominal) || 0) || waktuKartu(b) - waktuKartu(a) : (a, b) => waktuKartu(b) - waktuKartu(a);
+    return l.slice().sort((a, b) => (jenisKartu(a) - jenisKartu(b)) || kunci(a, b));
+  }
+
+  // ---------- Akun yang boleh dipilih per peran ----------
+  /** peran: 'bayar' (Pengeluaran) | 'masuk' (Pemasukan) | 'asal' (Transfer dari) | 'tujuan' (Transfer ke). Akun nonaktif tidak ditawarkan. */
+  function akunUntuk(akunList, peran, kecualiId) {
+    return hidup(akunList).filter((a) => a.aktif !== false && a.id !== kecualiId && (
+      peran === 'bayar' ? a.tipe !== 'piutang' : peran === 'masuk' ? a.tipe === 'likuid' : peran === 'asal' ? a.tipe === 'likuid' || a.tipe === 'piutang' : true));
+  }
+
+  // ---------- Kategori (Pengaturan › Kategori) ----------
+  /** Kategori sistem terkunci; kategori Investasi tidak bisa dinonaktifkan (dipakai Target). */
+  const bisaUbahKategori = (k) => !!k && !k.deleted && !k.sistem;
+  const bisaNonaktifKategori = (k) => bisaUbahKategori(k) && k.kelompok !== 'investasi';
+  function galatNamaKategori(nama, kategori, jenis, kecualiId) {
+    const n = String(nama || '').trim();
+    if (!n) return 'Isi nama kategori.';
+    if (n.length > 30) return 'Nama maksimal 30 karakter.';
+    const dobel = (kategori || []).find((k) => !k.deleted && k.id !== kecualiId && k.jenis === jenis && normKet(k.nama) === normKet(n));
+    return dobel ? 'Sudah ada kategori "' + dobel.nama + '"' + (dobel.aktif === false ? ' (nonaktif: aktifkan lagi saja).' : '.') : '';
+  }
+  function tambahKategori(kategori, inp, ctx) {
+    const jenis = inp.jenis === 'pemasukan' ? 'pemasukan' : 'pengeluaran', g = galatNamaKategori(inp.nama, kategori, jenis);
+    if (g) return { ok: false, galat: g };
+    const ts = isoWIB(ctx && ctx.now), urutan = Math.max(0, ...kategori.map((k) => Number(k.urutan) || 0)) + 1;
+    const k = { id: buatId('kat', ctx && ctx.now, ctx && ctx.rnd), created_at: ts, updated_at: ts, deleted: false, rev: 1, device_id: (ctx && ctx.device_id) || '', nama: String(inp.nama).trim(), jenis, kelompok: jenis === 'pemasukan' ? 'sumber' : 'ber_pagu', sistem: false, kata_kunci: '', urutan, aktif: true };
+    kategori.push(k); return { ok: true, kategori: k };
+  }
+  function gantiNamaKategori(kategori, id, nama, ctx) {
+    const k = kategori.find((x) => x.id === id); if (!bisaUbahKategori(k)) return { ok: false, galat: 'Kategori sistem tidak bisa diubah.' };
+    const g = galatNamaKategori(nama, kategori, k.jenis, id); if (g) return { ok: false, galat: g };
+    k.nama = String(nama).trim(); k.updated_at = isoWIB(ctx && ctx.now); k.rev = (k.rev || 1) + 1; return { ok: true, kategori: k };
+  }
+  /** Nonaktif = hilang dari pilihan baru; transaksi lama, anggaran bulan lalu, dan riwayat tetap. */
+  function setAktifKategori(kategori, id, aktif, ctx) {
+    const k = kategori.find((x) => x.id === id); if (!bisaUbahKategori(k)) return { ok: false, galat: 'Kategori sistem tidak bisa diubah.' };
+    if (!aktif && !bisaNonaktifKategori(k)) return { ok: false, galat: 'Kategori ' + k.nama + ' dipakai Target dan tidak bisa dinonaktifkan.' };
+    k.aktif = !!aktif; k.updated_at = isoWIB(ctx && ctx.now); k.rev = (k.rev || 1) + 1; return { ok: true, kategori: k };
+  }
 
   // ---------- Parser ketik cepat ----------
   const ALIAS = [
@@ -471,7 +672,7 @@
     if (mode !== 'transfer') {
       const cocok = new Set();
       for (const k of kats) {
-        if (k.deleted || k.sistem || k.jenis !== jenisKat) continue;
+        if (k.deleted || k.sistem || k.aktif === false || k.jenis !== jenisKat) continue;
         for (const kw of String(k.kata_kunci || '').split(',').map((x) => x.trim()).filter(Boolean)) if (new RegExp('(^|[^a-z0-9])' + esc(kw), 'i').test(s)) { cocok.add(k.id); break; }
       }
       if (cocok.size === 1) set('kategori_id', [...cocok][0]);
@@ -503,6 +704,8 @@
     sesuaikanSaldo, aturSaldoAwal, pengingatSaldo, bergeserPenyesuaian, ringkasTarget,
     siklusCC, nominalAutodebet, buatKartuAutodebet,
     kurangKartu, bisaUbahJenisKartu, ubahJenisKartu, kartuSerupa, terapkanKategoriSerupa, bisaSetujuSatuKetuk, layakSetujuiSemua, ringkasSetujuiSemua, setujuiKartu, sebagianSetuju, abaikanKartu,
+    buatTagihanManual, kartuAutodebetMenunggu, lengkapiDataAwal, terapkanUbah, ubahKartu, merchantKartu, merchantTransaksi, catatanMerchant, cariBelanjaAsal, buktiGabungan,
+    sumberKartu, ringkasSumber, daftarAntrean, akunUntuk, bisaUbahKategori, bisaNonaktifKategori, tambahKategori, gantiNamaKategori, setAktifKategori, galatNamaKategori,
     parseKetikCepat,
   };
 });

@@ -228,6 +228,9 @@
           catatPerubahan();
           await kirimAntrean();
           var dariLain = await tarikSemua();
+          // [pfms-v6] Data bawaan baru (akun Piutang, kategori Saweran) ditambahkan di perangkat SETELAH tarik, supaya tidak
+          // menimpa/menggandakan baris yang sudah dibuat perangkat lain (ID tetap, jadi tetap satu baris). Lalu putaran ulang untuk mengirimnya.
+          if (deps.migrasi && deps.migrasi(data()) > 0) { tandaUlang = true; simpanLokal(); }
           var akun = SYNC.akunPerluSesuaikanUlang(store, dariLain);
           if (akun.length) { peringatanAkun = akun; if (deps.peringatkan) deps.peringatkan(akun); }
         } while (tandaUlang);
