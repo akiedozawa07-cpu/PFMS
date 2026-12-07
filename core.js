@@ -286,10 +286,44 @@
   function kurangKartu(k) {
     const m = [];
     if (!(k.nominal > 0)) m.push('nominal'); if (!k.akun_id) m.push('akun');
-    if (k.jenis === 'pengeluaran' && !k.kategori_id) m.push('kategori');
+    // Refund: kategori diwarisi dari belanja asal oleh pembaca email; bila tidak ketemu, dipilih di kartu (spek 4.5).
+    if ((k.jenis === 'pengeluaran' || k.jenis === 'refund') && !k.kategori_id) m.push('kategori');
     if (k.jenis === 'transfer' && !k.akun_tujuan_id) m.push('akun_tujuan');
     if (k.jenis === 'pemasukan' && (!k.kategori_id || !k.tag)) m.push(!k.kategori_id ? 'sumber' : 'tag');
     return m;
+  }
+  /**
+   * Kartu email boleh dipindah antara Pengeluaran dan Transfer (mis. transfer myBCA/Flip ke rekening sendiri).
+   * Tidak untuk kartu Autodebet, Refund, Pemasukan, atau kartu dari akun kredit (transfer hanya dari akun likuid).
+   */
+  function bisaUbahJenisKartu(k, akunList) {
+    if (!k || k.status !== 'baru' || jenisKartu(k) || (k.jenis !== 'pengeluaran' && k.jenis !== 'transfer')) return false;
+    const a = (akunList || []).find((x) => x.id === k.akun_id);
+    return !a || a.tipe === 'likuid';
+  }
+  /** Pengeluaran ↔ Transfer. Kategori dikosongkan untuk Transfer; akun tujuan dikosongkan untuk Pengeluaran. */
+  function ubahJenisKartu(k, jenis, ctx) {
+    if (jenis !== 'pengeluaran' && jenis !== 'transfer') return false;
+    if (k.jenis === jenis) return true;
+    k.jenis = jenis;
+    if (jenis === 'transfer') k.kategori_id = ''; else k.akun_tujuan_id = '';
+    k.kurang = kurangKartu(k); k.updated_at = isoWIB(ctx && ctx.now); k.rev = (k.rev || 1) + 1;
+    return true;
+  }
+  const normKet = (s) => String(s || '').toUpperCase().replace(/[^A-Z0-9]+/g, ' ').trim();
+  /** Kartu Pengeluaran lain yang masih menunggu, berketerangan (merchant/penerima) sama, dan belum berkategori. */
+  function kartuSerupa(k, antrean) {
+    const n = normKet(k.keterangan);
+    if (!n || k.jenis !== 'pengeluaran') return [];
+    return (antrean || []).filter((x) => x !== k && x.id !== k.id && !x.deleted && x.status === 'baru' && !jenisKartu(x)
+      && x.jenis === 'pengeluaran' && !x.kategori_id && normKet(x.keterangan) === n);
+  }
+  /** Terapkan kategori kartu k ke kartu serupa. Hasil: jumlah kartu yang diubah. */
+  function terapkanKategoriSerupa(k, antrean, ctx) {
+    if (!k.kategori_id) return 0;
+    const daftar = kartuSerupa(k, antrean);
+    daftar.forEach((x) => { x.kategori_id = k.kategori_id; x.kurang = kurangKartu(x); x.updated_at = isoWIB(ctx && ctx.now); x.rev = (x.rev || 1) + 1; });
+    return daftar.length;
   }
   /** Satu ketuk: hanya kartu lengkap, tanpa tanda duplikat, bukan terjadwal. */
   function bisaSetujuSatuKetuk(k) { return k.status === 'baru' && kurangKartu(k).length === 0 && !k.tanda_duplikat && !jenisKartu(k) && k.template !== 'terjadwal'; }
@@ -310,6 +344,12 @@
     } else {
       const v = validasiTransaksi({ jenis: k.jenis, nominal: k.nominal, akun_id: k.akun_id, kategori_id: k.kategori_id, tag: k.tag }, ctx.akunList); if (!v.ok) return { ok: false, galat: v.galat };
       baris = [barisTransaksi({ jenis: k.jenis, tanggal: k.tanggal_transaksi, nominal: k.nominal, akun_id: k.akun_id, kategori_id: k.kategori_id, tag: k.jenis === 'pemasukan' ? k.tag : '', keterangan: k.keterangan || '', asal, ref_no: k.ref_no || '', ref_kunci: k.ref_kunci || '' }, ctx)];
+      // Biaya admin di email Pengeluaran (mis. BI FAST ke orang lain, Shopee digital) → baris Biaya Admin terhubung, seperti transfer.
+      const adm = Number(k.biaya_admin) || 0;
+      if (k.jenis === 'pengeluaran' && adm > 0) {
+        if (!Number.isInteger(adm)) return { ok: false, galat: ['Biaya admin tidak valid.'] };
+        baris.push(barisTransaksi({ jenis: 'pengeluaran', tanggal: k.tanggal_transaksi, nominal: adm, akun_id: k.akun_id, kategori_id: 'kat_biayaadmin', keterangan: 'Biaya admin', induk_id: baris[0].id, asal }, Object.assign({}, ctx, { id: buatId('trx', ((ctx && ctx.now) || Date.now()) + 1) })));
+      }
     }
     baris.forEach((b) => { b.antrean_id = k.id; });
     return { ok: true, baris, statusKartu: 'disetujui', transaksiId: baris[0].id };
@@ -462,7 +502,7 @@
     paguBerlaku, statusPagu, terpakaiPerKategori, anggaranBulan, ubahPagu, arusKas,
     sesuaikanSaldo, aturSaldoAwal, pengingatSaldo, bergeserPenyesuaian, ringkasTarget,
     siklusCC, nominalAutodebet, buatKartuAutodebet,
-    kurangKartu, bisaSetujuSatuKetuk, layakSetujuiSemua, ringkasSetujuiSemua, setujuiKartu, sebagianSetuju, abaikanKartu,
+    kurangKartu, bisaUbahJenisKartu, ubahJenisKartu, kartuSerupa, terapkanKategoriSerupa, bisaSetujuSatuKetuk, layakSetujuiSemua, ringkasSetujuiSemua, setujuiKartu, sebagianSetuju, abaikanKartu,
     parseKetikCepat,
   };
 });

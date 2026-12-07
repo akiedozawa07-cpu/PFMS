@@ -157,7 +157,7 @@ function vAntrean() {
   const d = A.d, out = [];
   const baru = d.antrean.filter((k) => !k.deleted && k.status === 'baru').sort((a, b) => (a.template === 'terjadwal_autodebet') - (b.template === 'terjadwal_autodebet'));
   const abaikan = d.antrean.filter((k) => !k.deleted && k.status === 'diabaikan');
-  out.push(card('', h('div', { class: 'note' }, 'Kartu Antrean tidak mengubah saldo sampai kamu menyetujuinya. Pembacaan email otomatis belum tersambung di versi ini.'), h('div', { class: 'row', style: 'margin-top:8px' }, btn('Catat tagihan CC BCA', 'ghost', () => bukaModal({ type: 'tagihanCC' })))));
+  out.push(card('', h('div', { class: 'note' }, 'Kartu Antrean tidak mengubah saldo sampai kamu menyetujuinya. Email transaksi dibaca otomatis tiap 30 menit; tarik layar ke bawah untuk mengambil kartu terbaru.'), h('div', { class: 'row', style: 'margin-top:8px' }, btn('Catat tagihan CC BCA', 'ghost', () => bukaModal({ type: 'tagihanCC' })))));
   const ring = P.ringkasSetujuiSemua(baru);
   if (!baru.length) out.push(card('', h('b', null, 'Antrean kosong'), h('div', { class: 'note' }, 'Kartu dari email dan kartu Autodebet CC BCA akan muncul di sini.')));
   baru.forEach((k) => out.push(kartuAntrean(k)));
@@ -165,20 +165,36 @@ function vAntrean() {
   if (abaikan.length) { out.push(h('div', { class: 'hd' }, 'Diabaikan')); abaikan.forEach((k) => out.push(card('', h('div', { class: 'row' }, h('span', null, h('div', { class: 't' }, k.keterangan || 'Tanpa keterangan'), h('div', { class: 's' }, rp(k.nominal || 0))), btn('Pulihkan', '', () => aksiBaru(() => P.abaikanKartu(k, false, ctx()))))))); }
   return out;
 }
+// Nama sumber email untuk chip kartu (id template dari pembaca email, spek 4.1).
+const NAMA_TEMPLATE = { mybca_itj: 'myBCA', bca_tarik_tunai: 'Tarik tunai BCA', bca_setor_tunai: 'Setor tunai BCA', cc_bca_trx: 'CC BCA', cc_bca_reversal: 'Reversal CC BCA',
+  livin_bayar: 'Livin', livin_transfer: 'Livin', livin_topup: 'Livin', livin_topup_emoney: 'Livin', livin_pembelian: 'Livin',
+  shopee_digital: 'Shopee digital', google_play: 'Google Play', gojek_langganan: 'Gojek', gopaylater_bayar: 'GoPay Later' };
+/** Akun yang terakhir dipilih untuk kartu dari sumber yang sama (spek 4.4: chip saran, bukan nilai tersimpan). */
+function saranAkunKartu(k) {
+  if (k.akun_id || !k.template) return '';
+  const lalu = A.d.antrean.filter((x) => x.id !== k.id && !x.deleted && x.template === k.template && x.status === 'disetujui' && x.akun_id).sort((a, b) => String(b.updated_at).localeCompare(String(a.updated_at)))[0];
+  return lalu && A.d.akun.some((a) => a.id === lalu.akun_id) ? lalu.akun_id : '';
+}
 function kartuAntrean(k) {
-  const d = A.d, kurang = P.kurangKartu(k), auto = k.template === 'terjadwal_autodebet', edit = A.antEdit[k.id];
+  const d = A.d, kurang = P.kurangKartu(k), auto = k.template === 'terjadwal_autodebet', edit = A.antEdit[k.id], saranAkun = saranAkunKartu(k);
+  const serupa = k.kategori_id ? P.kartuSerupa(k, d.antrean) : [];
   const sel = (val, opts, on) => h('select', { class: 'field', onchange: (e) => on(e.target.value) }, h('option', { value: '' }, 'Pilih…'), opts.map(([v, t]) => h('option', Object.assign({ value: v }, v === val ? { selected: true } : {}), t)));
   const mut = (f) => { f(); k.updated_at = P.isoWIB(); k.rev = (k.rev || 1) + 1; k.kurang = P.kurangKartu(k); simpan(); render(); };
   const body = [
-    h('div', { class: 'row' }, h('div', { class: 'chips' }, auto ? [chip('Terjadwal', 'dash'), chip('Tanpa email')] : [chip(k.jenis), k.template ? chip(k.template) : null, kurang.length ? chip('Tidak lengkap', 'am') : chip('Lengkap', 'em'), k.tanda_duplikat ? chip('Mungkin duplikat', 'am') : null]), h('b', null, rp(k.nominal || 0))),
+    h('div', { class: 'row' }, h('div', { class: 'chips' }, auto ? [chip('Terjadwal', 'dash'), chip('Tanpa email')] : [chip(k.jenis), k.template ? chip(NAMA_TEMPLATE[k.template] || k.template) : null, kurang.length ? chip('Tidak lengkap', 'am') : chip('Lengkap', 'em'), k.tanda_duplikat ? chip('Mungkin duplikat', 'am') : null]), h('b', null, rp(k.nominal || 0))),
     h('div', { class: 't', style: 'margin-top:6px;font-weight:600' }, k.keterangan || 'Tanpa keterangan'),
-    h('div', { class: 'note' }, k.jenis === 'transfer' ? akunNama(k.akun_id) + ' → ' + akunNama(k.akun_tujuan_id) : (k.kategori_id ? katNama(k.kategori_id) : 'Kategori belum dipilih') + ' · ' + akunNama(k.akun_id)),
+    h('div', { class: 'note' }, (k.jenis === 'transfer' ? akunNama(k.akun_id) + ' → ' + akunNama(k.akun_tujuan_id) : (k.kategori_id ? katNama(k.kategori_id) : 'Kategori belum dipilih') + ' · ' + akunNama(k.akun_id)) + (Number(k.biaya_admin) > 0 ? ' · admin ' + rp(Number(k.biaya_admin)) : '')),
+    saranAkun ? h('div', { class: 'row', style: 'justify-content:flex-start;gap:8px;margin-top:6px' }, h('span', { class: 'note' }, 'Terakhir dipakai:'), h('button', { class: 'pick', onclick: () => mut(() => { k.akun_id = saranAkun; }) }, akunNama(saranAkun))) : null,
+    serupa.length ? h('button', { class: 'pick', style: 'margin-top:6px', onclick: () => aksiBaru(() => { const n = P.terapkanKategoriSerupa(k, d.antrean, ctx()); toast('Kategori ' + katNama(k.kategori_id) + ' diterapkan ke ' + n + ' kartu'); }) },
+      'Terapkan ' + katNama(k.kategori_id) + ' ke ' + serupa.length + ' kartu lain dari ' + (k.keterangan || 'penerima ini') + ' ›') : null,
     k.tanggal_transaksi ? h('div', { class: 'note' }, (auto ? 'Jatuh tempo ' : '') + tglPendek(k.tanggal_transaksi)) : null,
     k.catatan ? h('div', { class: 'note' }, k.catatan) : null,
   ];
   if (auto) body.push(h('div', { class: 'note', style: 'margin-top:6px' }, 'Tanpa email bukti. Nominal = tagihan − pembayaran manual yang sudah tercatat. Setujui hanya setelah saldo BCA terlihat berkurang.'), h('label', { class: 'row', style: 'justify-content:flex-start;gap:10px;min-height:44px' }, h('input', { type: 'checkbox', checked: !!A.antEdit['ok_' + k.id], onchange: (e) => { A.antEdit['ok_' + k.id] = e.target.checked; render(); }, style: 'width:22px;height:22px' }), h('span', { style: 'font-size:13px' }, 'Saldo BCA sudah berkurang')));
   if (edit || kurang.length) {
     body.push(h('div', { class: 'col', style: 'margin-top:8px' },
+      // Transfer myBCA/Flip ke rekening sendiri tercatat Pengeluaran oleh pembaca email; di sini bisa dipindah ke Transfer.
+      P.bisaUbahJenisKartu(k, d.akun) ? field('Jenis', seg([['pengeluaran', 'Pengeluaran'], ['transfer', 'Transfer']], k.jenis, (v) => mut(() => { P.ubahJenisKartu(k, v, ctx()); }))) : null,
       k.jenis !== 'transfer' ? field('Kategori / sumber', sel(k.kategori_id, d.kategori.filter((x) => !x.sistem && x.jenis === (k.jenis === 'pemasukan' ? 'pemasukan' : 'pengeluaran')).map((x) => [x.id, x.nama]), (v) => mut(() => { k.kategori_id = v; }))) : null,
       field(k.jenis === 'transfer' ? 'Dari' : 'Akun', sel(k.akun_id, d.akun.filter((a) => k.jenis !== 'transfer' || a.tipe === 'likuid').map((a) => [a.id, a.nama]), (v) => mut(() => { k.akun_id = v; }))),
       k.jenis === 'transfer' ? field('Ke', sel(k.akun_tujuan_id, d.akun.filter((a) => a.id !== k.akun_id).map((a) => [a.id, a.nama]), (v) => mut(() => { k.akun_tujuan_id = v; }))) : null,
@@ -186,7 +202,20 @@ function kartuAntrean(k) {
   }
   const aksi = [];
   if (k.tanda_duplikat) {
-    aksi.push(btn('Gabung', 'ghost', () => aksiBaru(() => { k.status = 'digabung'; const t = d.transaksi.find((x) => x.id === k.duplikat_dengan_id); if (t) t.bukti_email_ids = [t.bukti_email_ids, k.gmail_message_id || k.id].filter(Boolean).join(','); toast('Digabung sebagai bukti, tidak menambah transaksi'); })));
+    aksi.push(btn('Gabung', 'ghost', () => aksiBaru(() => {
+      // Pasangan bisa transaksi atau kartu Antrean lain (pembaca email); kartu yang sudah disetujui diwakili transaksinya.
+      let t = d.transaksi.find((x) => x.id === k.duplikat_dengan_id);
+      if (!t) { const q = d.antrean.find((x) => x.id === k.duplikat_dengan_id); if (q && q.transaksi_id) t = d.transaksi.find((x) => x.id === q.transaksi_id); }
+      // Struk dipecah per kategori: bukti dicatat di baris pertama struk; satu struk hanya bisa digabung sekali.
+      if (t && t.struk_id) {
+        const baris = d.transaksi.filter((x) => !x.deleted && x.struk_id === t.struk_id);
+        if (baris.some((x) => x.bukti_email_ids)) { toast('Struk ini sudah punya bukti email. Pilih Tetap catat atau Abaikan.'); return; }
+        t = baris[0] || t;
+      }
+      k.status = 'digabung';
+      if (t) { t.bukti_email_ids = [t.bukti_email_ids, k.gmail_message_id || k.id].filter(Boolean).join(','); t.updated_at = P.isoWIB(); t.rev = (t.rev || 1) + 1; toast('Digabung sebagai bukti, tidak menambah transaksi'); }
+      else toast('Digabung. Setujui kartu pasangannya untuk mencatat transaksinya.');
+    })));
     aksi.push(btn('Tetap catat', 'pri', () => setujui(k, { tetapCatat: true })));
   } else {
     aksi.push(btn(auto ? 'Setujui saat terdebet' : kurang.length ? 'Lengkapi dulu' : 'Setujui', kurang.length || (auto && !A.antEdit['ok_' + k.id]) ? '' : 'pri', () => setujui(k, { konfirmasiTerdebet: !!A.antEdit['ok_' + k.id] }), { disabled: kurang.length > 0 || (auto && !A.antEdit['ok_' + k.id]), style: 'flex:2' }));
@@ -358,6 +387,7 @@ function vQuick() {
   const els = [];
   els.push(h('div', { class: 'row' }, h('h2', { style: 'font-size:18px' }, edit ? 'Ubah transaksi' : 'Quick Input'), btn('Tutup', '', () => { A.q = null; render(); })));
   if (!edit) els.push(seg(Object.entries(MODE), q.mode, (m) => { const keep = { teks: q.teks, tanggal: q.tanggal }; A.q = qBaru(m, keep); qParser(); render(); }));
+  if (!edit && q.mode === 'pengeluaran' && window.PFMS_STRUK) els.push(h('div', null, h('button', { class: 'pick', onclick: () => window.PFMS_STRUK.buka() }, 'Scan struk / bukti bayar ›')));
   if (!edit) {
     els.push(h('input', { class: 'field', 'data-k': 'teks', placeholder: 'Ketik cepat: makan 25rb pakai gopay', autocomplete: 'off', value: q.teks, oninput: (e) => { q.teks = e.target.value; qParser(); render(); } }));
     if (q.saran.pindahMode && q.saran.pindahMode !== q.mode) els.push(h('div', null, h('button', { class: 'pick', onclick: () => { const keep = { teks: q.teks, tanggal: q.tanggal }; A.q = qBaru(q.saran.pindahMode, keep); qParser(); render(); } }, 'Pindah ke ' + MODE[q.saran.pindahMode] + ' ›')));
@@ -411,7 +441,7 @@ function vModal() {
     const baris = [['Jenis', t.jenis], ['Nominal', rp(t.nominal)], ['Tanggal', tglPanjang(P.tglWIB(t.tanggal)) + ' ' + t.tanggal.slice(11, 16)], ['Akun', t.jenis === 'transfer' ? akunNama(t.akun_id) + ' → ' + akunNama(t.akun_tujuan_id) : akunNama(t.akun_id)], t.kategori_id ? ['Kategori', katNama(t.kategori_id)] : null, t.tag ? ['Tag', t.tag] : null, t.keterangan ? ['Keterangan', t.keterangan] : null, t.catatan ? ['Catatan', t.catatan] : null, adm ? ['Biaya admin', rp(adm.nominal)] : null, t.saluran ? ['Saluran', t.saluran] : null, ['Asal', t.asal], ['ID', t.id]].filter(Boolean);
     const bisaEdit = ['pengeluaran', 'pemasukan', 'transfer'].includes(t.jenis) && !t.induk_id;
     return dlg(h('div', { class: 'row' }, h('b', null, 'Detail transaksi'), btn('Tutup', '', tutupModal, { style: 'min-height:36px' })), baris.map(([k, v2]) => h('div', { class: 'row', style: 'font-size:12px;align-items:flex-start' }, h('span', { class: 'mut' }, k), h('span', { style: 'text-align:right;word-break:break-word' }, v2))),
-      h('div', { class: 'grid2' }, bisaEdit ? btn('Ubah', '', () => { A.modal = null; A.q = qDariTrx(t); render(); }) : null, btn('Hapus', 'dng', () => bukaModal({ type: 'confirm', title: 'Hapus transaksi?', body: t.jenis === 'transfer' ? 'Transfer dan biaya adminnya ikut dihapus. Bisa diurungkan setelah ini.' : 'Saldo akan dihitung ulang. Bisa diurungkan setelah ini.', label: 'Hapus', danger: true, ok: () => { P.tandaiHapus(d.transaksi, t.id, true, ctx()); simpan(); toast('Transaksi dihapus', () => aksiBaru(() => P.tandaiHapus(d.transaksi, t.id, false, ctx()))); } }))));
+      h('div', { class: 'grid2' }, bisaEdit ? btn(t.struk_id && window.PFMS_STRUK ? 'Ubah struk' : 'Ubah', '', () => { if (t.struk_id && window.PFMS_STRUK) { window.PFMS_STRUK.bukaUbah(t.struk_id); return; } A.modal = null; A.q = qDariTrx(t); render(); }) : null, btn('Hapus', 'dng', () => bukaModal({ type: 'confirm', title: 'Hapus transaksi?', body: t.jenis === 'transfer' ? 'Transfer dan biaya adminnya ikut dihapus. Bisa diurungkan setelah ini.' : t.struk_id ? 'Semua baris dari struk ini ikut dihapus. Bisa diurungkan setelah ini.' : 'Saldo akan dihitung ulang. Bisa diurungkan setelah ini.', label: 'Hapus', danger: true, ok: () => { P.tandaiHapus(d.transaksi, t.id, true, ctx()); simpan(); toast('Transaksi dihapus', () => aksiBaru(() => P.tandaiHapus(d.transaksi, t.id, false, ctx()))); } }))));
   }
   if (m.type === 'pagu') {
     const k = d.kategori.find((x) => x.id === m.id), cur = P.paguBerlaku(d.anggaran, m.id, A.ym);
@@ -459,8 +489,9 @@ function vPengaturan() {
   const d = A.d, out = [h('div', { class: 'top' }, h('h1', null, 'Pengaturan'), btn('Tutup', '', () => { A.page = null; render(); }))];
   out.push(card('', h('b', null, 'Pengingat Sesuaikan saldo'), h('div', { class: 'note' }, 'Satu pengingat untuk semua akun. Akun disebut bila terakhir dicek lebih lama dari interval.'), h('div', { class: 'chips', style: 'margin-top:8px' }, [1, 3, 7, 14, 30].map((n) => h('button', { class: 'pick', 'aria-pressed': d.pengaturan.interval_pengingat_saldo_hari === n, onclick: () => aksiBaru(() => { d.pengaturan.interval_pengingat_saldo_hari = n; }) }, n + ' hari')))));
   out.push(vSambungan());
+  if (window.PFMS_STRUK) out.push(window.PFMS_STRUK.kartuGemini());
   out.push(card('', h('b', null, 'Cadangan data'), h('div', { class: 'note' }, sambunganAktif() ? 'Data juga ada di Google Sheets. Ekspor JSON tetap berguna sebagai cadangan terpisah. Memulihkan cadangan hanya bisa saat perangkat diputuskan dari Sheets.' : 'Data tersimpan di perangkat ini saja. Ekspor berkala, atau sambungkan ke Google Sheets di atas.'), h('div', { class: 'grid2', style: 'margin-top:8px' }, btn('Ekspor JSON', 'ghost', ekspor), btn('Impor JSON', '', () => { if (sambunganAktif()) { toast('Putuskan perangkat dulu (Sambungan) sebelum memulihkan cadangan.'); return; } document.getElementById('impor').click(); }))));
-  out.push(card('', h('b', null, 'Belum tersambung di versi ini'), h('div', { class: 'note' }, 'Pembacaan email (Antrean otomatis), scan struk, AI & Evaluasi, Chat AI, Saran pagu, dan Financial Health Score (ditunda sampai ≥ 28 hari data).')));
+  out.push(card('', h('b', null, 'Belum tersambung di versi ini'), h('div', { class: 'note' }, (window.PFMS_STRUK ? '' : 'Scan struk, ') + 'AI & Evaluasi, Chat AI, Saran pagu, dan Financial Health Score (ditunda sampai ≥ 28 hari data).')));
   out.push(card('warn', h('b', null, 'Hapus data di perangkat ini'), h('div', { class: 'note' }, 'Menghapus semua transaksi, saldo awal, dan pengaturan lokal. Ekspor dulu bila perlu.'), h('div', { style: 'margin-top:8px' }, btn('Hapus semua data lokal', 'dng', () => sambunganAktif() ? toast('Perangkat masih tersambung ke Sheets. Pakai "Putuskan perangkat ini" di Sambungan.') : bukaModal({ type: 'confirm', title: 'Hapus semua data lokal?', body: 'Tidak bisa diurungkan. Pastikan sudah ekspor cadangan.', label: 'Hapus semua', danger: true, ok: () => { const dv = A.d.device_id; A.d = P.dataAwal(Date.now()); A.d.device_id = dv; A.page = null; simpan(); toast('Data lokal dihapus'); } })))));
   return out;
 }
@@ -505,9 +536,18 @@ function vSambungan() {
     hasil ? card('', hasil.menunggu ? h('div', { class: 'note' }, 'Menguji…') : hasil.ok ? [
       h('div', { class: 'note' }, 'Server menjawab dan token berlaku.'),
       h('div', { class: hasil.sheets === false ? 'wrn' : 'note' }, hasil.sheets === false ? 'Sheet hilang: ' + (hasil.sheet_hilang || []).join(', ') + '. Jalankan setupSinkron() lagi.' : 'Semua sheet lengkap.'),
-      h('div', { class: hasil.ditolak_7_hari ? 'wrn' : 'note' }, (hasil.ditolak_7_hari || 0) + ' percobaan ditolak dalam 7 hari terakhir.' + (hasil.ditolak_7_hari ? ' Bila bukan kamu, jalankan rotasiToken() di Apps Script.' : ''))
+      h('div', { class: hasil.gmail === 'aktif' ? 'note' : 'wrn' }, teksStatusGmail(hasil)),
+      h('div', { class: hasil.ditolak_7_hari ? 'wrn' : 'note' }, (hasil.ditolak_7_hari || 0) + ' percobaan ditolak dalam 7 hari terakhir.' + (hasil.ditolak_7_hari ? ' Bila bukan kamu, jalankan rotasiToken() di Apps Script.' : '')),
+      window.PFMS_STRUK ? window.PFMS_STRUK.barisUji(hasil) : null
     ] : h('div', { class: 'err' }, galatSync(hasil.galat))) : null,
     h('div', { style: 'margin-top:8px' }, btn('Putuskan perangkat ini', 'dng', () => bukaModal({ type: 'confirm', title: 'Putuskan perangkat ini?', body: 'Token dan data di perangkat ini dihapus. Data di Google Sheets tidak terhapus. Perubahan yang belum terkirim ikut hilang.' + (st.menunggu ? ' Saat ini ada ' + st.menunggu + ' perubahan belum terkirim.' : ''), label: 'Putuskan', danger: true, ok: async () => { await putuskanUI(); } }))));
+}
+function teksStatusGmail(u) {
+  const t = u.gmail_terakhir ? ' Terakhir dibaca ' + String(u.gmail_terakhir).slice(0, 16).replace('T', ' ') + '.' : '';
+  if (u.gmail === 'aktif') return 'Pembaca email aktif (tiap 30 menit).' + t;
+  if (u.gmail === 'belum_dijadwalkan') return 'Pembaca email belum dijadwalkan. Jalankan pasangJadwalEmail() di Apps Script.' + t;
+  if (u.gmail === 'galat') return 'Pembacaan email terakhir gagal: ' + (u.gmail_galat || 'galat') + '.' + t;
+  return 'Pembaca email belum dipasang di Apps Script.';
 }
 async function hubungkanUI() {
   const f = A.sbF = A.sbF || { url: '', token: '', sibuk: false, pesan: '' };
@@ -594,6 +634,7 @@ function vApp() {
   const side = h('aside', { class: 'side' }, h('h2', null, 'PFMS'), h('button', { class: 'btn pri', onclick: () => openQuick('pengeluaran') }, '+ Quick Input'), TABS.map(([k, t]) => h('button', { 'aria-current': A.tab === k && !A.page ? 'page' : null, onclick: () => go(k) }, t)), h('button', { onclick: () => { A.page = 'pengaturan'; render(); } }, 'Pengaturan'));
   const kids = [side, h('main', { class: 'main' }, isi), nav];
   if (A.q) kids.push(h('div', { class: 'scrim', onclick: (e) => { if (e.target.classList.contains('scrim')) { A.q = null; render(); } } }, vQuick()));
+  if (A.struk && window.PFMS_STRUK) kids.push(window.PFMS_STRUK.view());
   const mod = vModal(); if (mod) kids.push(mod);
   if (A.toast) kids.push(h('div', { class: 'toast', role: 'status' }, A.toast.msg, A.toast.undo ? h('button', { class: 'btn', style: 'min-height:36px;color:var(--em);border:0;background:transparent', onclick: () => { const u = A.toast.undo; A.toast = null; u(); } }, 'Urungkan') : null));
   return h('div', { class: 'app' }, kids);
@@ -622,12 +663,21 @@ function pasangSinkron() {
   document.addEventListener('touchstart', (e) => { y0 = window.scrollY <= 0 && e.touches.length === 1 ? e.touches[0].clientY : null; }, { passive: true });
   document.addEventListener('touchend', (e) => { if (y0 !== null && e.changedTouches[0].clientY - y0 > 110 && Sinkron.aktif()) { toast('Menyinkron…'); Sinkron.sinkronSekarang(); } y0 = null; }, { passive: true });
 }
+// Scan struk (struk.js). Server dipanggil lewat URL + token sambungan yang sama; tanpa sambungan, layar struk menyarankan isi manual.
+function pasangStruk() {
+  const S = window.PFMS_STRUK; if (!S) return;
+  S.pasang({ A, P, h, btn, card, chip, field, rp, today, simpan, render, toast, aksiBaru, bukaModal, ctx, dev, akunNama, katNama,
+    terhubung: () => sambunganAktif(),
+    panggil: async (aksi, isi) => { const sm = Sinkron && Sinkron.aktif() ? Sinkron.untukDisimpan() : null; if (!sm || !sm.sambungan) return { ok: false, galat: 'belum_tersambung' }; return window.PFMS_SINKRON.kirimHttp(sm.sambungan.url, sm.sambungan.token, aksi, isi); },
+    isiManual: () => openQuick('pengeluaran') });
+}
 async function init() {
   let s = await Store.load();
   if (!s || s.versi !== 1 || !Array.isArray(s.akun)) { s = P.dataAwal(Date.now()); s.device_id = P.buatId('dev'); Store.save(s); }
   s.target = s.target || []; s.tagihan_kredit = s.tagihan_kredit || []; s.antrean = s.antrean || [];
   A.d = s; window.__A = A;
   pasangSinkron();
+  pasangStruk();
   document.getElementById('impor').addEventListener('change', (e) => { if (e.target.files[0]) impor(e.target.files[0]); e.target.value = ''; });
   render();
   if (Sinkron) { const sm = await Store.ambil('sambungan'), sy = await Store.ambil('sync'); if (Sinkron.pulihkan({ sambungan: sm, store: sy })) { Sinkron.setelahUbah(); Sinkron.sinkronSekarang(); render(); } }
