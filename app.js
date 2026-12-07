@@ -1,0 +1,637 @@
+'use strict';
+(function () {
+const P = window.PFMS;
+const $root = document.getElementById('app');
+
+// ---------- util DOM (teks tak tepercaya hanya lewat textContent) ----------
+function h(tag, props) {
+  const e = document.createElement(tag);
+  if (props) for (const k in props) {
+    const v = props[k];
+    if (k.startsWith('aria-')) { e.setAttribute(k, String(v)); continue; }
+    if (v == null || v === false) continue;
+    if (k === 'class') e.className = v; else if (k === 'style') e.style.cssText = v;
+    else if (k.startsWith('on')) e.addEventListener(k.slice(2), v);
+    else if (k === 'value') e.value = v; else if (v === true) e.setAttribute(k, ''); else e.setAttribute(k, v);
+  }
+  for (let i = 2; i < arguments.length; i++) add(e, arguments[i]);
+  return e;
+}
+function add(e, c) { if (c == null || c === false) return; if (Array.isArray(c)) c.forEach((x) => add(e, x)); else e.append(c.nodeType ? c : document.createTextNode(String(c))); }
+const rp = (n) => (n < 0 ? '− ' : '') + 'Rp ' + Math.abs(n).toLocaleString('id-ID');
+const today = () => P.tglWIB(new Date());
+const tglPendek = (iso) => { const t = P.tglWIB(iso); return t.slice(8) + '/' + t.slice(5, 7); };
+const tglPanjang = (t) => new Date(t + 'T00:00:00Z').toLocaleDateString('id-ID', { weekday: 'long', day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC' });
+const bulanNama = (ym) => new Date(ym + '-01T00:00:00Z').toLocaleDateString('id-ID', { month: 'long', year: 'numeric', timeZone: 'UTC' });
+
+// ---------- penyimpanan (IndexedDB, cadangan localStorage, terakhir memori) ----------
+const Store = {
+  ok: true, db: null,
+  open() { return new Promise((res) => { try { const r = indexedDB.open('pfms', 1); r.onupgradeneeded = () => r.result.createObjectStore('kv'); r.onsuccess = () => { Store.db = r.result; res(); }; r.onerror = () => res(); } catch (e) { res(); } }); },
+  async load() {
+    await Store.open();
+    if (Store.db) { try { return await new Promise((res) => { const q = Store.db.transaction('kv').objectStore('kv').get('state'); q.onsuccess = () => res(q.result || null); q.onerror = () => res(null); }); } catch (e) { /* lanjut */ } }
+    try { const s = localStorage.getItem('pfms_state'); return s ? JSON.parse(s) : null; } catch (e) { Store.ok = false; return null; }
+  },
+  async save(state) {
+    if (Store.db) { try { await new Promise((res, rej) => { const tx = Store.db.transaction('kv', 'readwrite'); tx.objectStore('kv').put(state, 'state'); tx.oncomplete = res; tx.onerror = rej; }); Store.ok = true; return; } catch (e) { /* lanjut */ } }
+    try { localStorage.setItem('pfms_state', JSON.stringify(state)); Store.ok = true; } catch (e) { Store.ok = false; }
+  },
+  // Kunci tambahan ('sambungan' = URL + token, 'sync' = store sinkron). Hanya di IndexedDB, tidak pernah di localStorage.
+  async ambil(key) { if (!Store.db) return null; try { return await new Promise((res) => { const q = Store.db.transaction('kv').objectStore('kv').get(key); q.onsuccess = () => res(q.result || null); q.onerror = () => res(null); }); } catch (e) { return null; } },
+  async simpanSemua(state, ekstra) {
+    if (Store.db) { try { await new Promise((res, rej) => { const tx = Store.db.transaction('kv', 'readwrite'), os = tx.objectStore('kv'); os.put(state, 'state'); Object.keys(ekstra || {}).forEach((k) => { if (ekstra[k] === null || ekstra[k] === undefined) os.delete(k); else os.put(ekstra[k], k); }); tx.oncomplete = res; tx.onerror = rej; tx.onabort = rej; }); Store.ok = true; return; } catch (e) { /* lanjut */ } }
+    await Store.save(state);
+  },
+};
+let saveTimer = null, Sinkron = null;
+function simpanPenuh() { const sm = Sinkron ? Sinkron.untukDisimpan() : null; return Store.simpanSemua(A.d, { sambungan: sm ? sm.sambungan : null, sync: sm ? sm.store : null }); }
+// Selisih data dicatat ke antrean kirim SEGERA (waktu edit akurat); penulisan ke IndexedDB ditunda 150 ms.
+function simpan() { if (Sinkron) Sinkron.setelahUbah(); clearTimeout(saveTimer); saveTimer = setTimeout(async () => { await simpanPenuh(); if (!Store.ok) render(); }, 150); }
+
+// ---------- state ----------
+const A = { d: null, tab: 'dashboard', dompetSeg: 'akun', trxSeg: 'riwayat', akunId: null, page: null, q: null, modal: null, toast: null, filt: { jenis: '', tag: '', cari: '' }, ym: P.bulanWIB(new Date()), krOpen: false, antEdit: {}, adj: '', saldoAwalMode: {} };
+const dev = () => (A.d.device_id || '');
+const ctx = () => ({ akunList: A.d.akun, now: Date.now(), device_id: dev() });
+const akunNama = (id) => { const a = A.d.akun.find((x) => x.id === id); return a ? a.nama : '—'; };
+const katNama = (id) => { const k = A.d.kategori.find((x) => x.id === id); return k ? k.nama : ''; };
+const ringkas = () => P.ringkasSaldo(A.d.akun, A.d.transaksi);
+
+function toast(msg, undo) {
+  A.toast = { msg, undo }; render(); clearTimeout(toast.t);
+  toast.t = setTimeout(() => { A.toast = null; render(); }, undo ? 7000 : 2800);
+}
+function bukaModal(m) { A.modal = m; render(); }
+function tutupModal() { A.modal = null; render(); }
+function aksiBaru(f) { f(); simpan(); render(); }
+
+// ---------- komponen kecil ----------
+const card = (cls, ...k) => h('div', { class: 'card ' + (cls || '') }, ...k);
+const chip = (t, cls) => h('span', { class: 'chip ' + (cls || '') }, t);
+const btn = (t, cls, on, extra) => h('button', Object.assign({ type: 'button', class: 'btn ' + (cls || ''), onclick: on }, extra || {}), t);
+const seg = (opts, val, on) => h('div', { class: 'seg', role: 'group' }, opts.map(([k, t]) => h('button', { type: 'button', 'aria-pressed': val === k, onclick: () => on(k) }, t)));
+function barP(persen, status) { return h('div', { class: 'bar ' + (status === 'lewat' ? 'o' : status === 'waspada' ? 'w' : '') }, h('i', { style: 'width:' + Math.min(100, Math.round(persen * 100)) + '%' })); }
+const statusChip = (s) => s === 'lewat' ? chip('lewat', 'co') : s === 'waspada' ? chip('waspada', 'co dash') : s === 'aman' ? chip('aman', 'em') : null;
+function field(label, input) { return h('label', { class: 'col', style: 'gap:4px' }, h('span', { class: 'lab' }, label), input); }
+
+// ---------- DASHBOARD ----------
+function vDashboard() {
+  const d = A.d, r = ringkas(), ym = P.bulanWIB(new Date());
+  const ang = P.anggaranBulan(ym, d, today()), ak = P.arusKas(d.transaksi, ym);
+  const belum = d.akun.filter((a) => !a.saldo_diisi).length;
+  const pg = P.pengamanCC(r, d.pengaturan.rasio_pengaman_cc);
+  const antBaru = d.antrean.filter((k) => !k.deleted && k.status === 'baru').length;
+  const alerts = ang.baris.filter((b) => b.status === 'waspada' || b.status === 'lewat');
+  const due = P.pengingatSaldo(d.akun.filter((a) => a.saldo_diisi), Date.now(), d.pengaturan.interval_pengingat_saldo_hari);
+  const out = [];
+  out.push(h('div', { class: 'top' }, h('h1', null, 'Dashboard'), h('button', { class: 'icbtn', 'aria-label': 'Pengaturan', onclick: () => { A.page = 'pengaturan'; render(); } }, '⚙')));
+  bannerSinkron().forEach((b) => out.push(b));
+  if (belum) out.push(card('am', h('div', { class: 'row' }, h('div', null, h('b', null, 'Saldo awal belum diisi'), h('div', { class: 'note' }, belum + ' dari 9 akun. Tanpa ini saldo mulai dari Rp 0.')), btn('Isi', 'ghost', () => { A.tab = 'dompet'; A.dompetSeg = 'akun'; render(); }))));
+  if (!Store.ok) out.push(card('warn', h('b', null, 'Penyimpanan di perangkat ini tidak tersedia'), h('div', { class: 'note' }, 'Data hilang saat halaman ditutup. Ekspor cadangan di Pengaturan.')));
+  out.push(card('fin', h('div', { class: 'row' }, h('span', { class: 'lab' }, 'Total saldo · akun likuid'), chip('6 akun')), h('div', { class: 'big' }, rp(r.totalLikuid)), antBaru ? h('div', { class: 'note', style: 'margin-top:6px' }, 'Data belum final: ada ' + antBaru + ' kartu Antrean menunggu') : null));
+  out.push(card('', h('button', { class: 'disc', 'aria-expanded': A.krOpen, onclick: () => { A.krOpen = !A.krOpen; render(); } },
+    h('span', null, h('div', { style: 'font-weight:600' }, 'Tagihan kredit'), h('div', { class: 'note' }, pg.rasioSekarang !== null ? 'Pengaman CC: likuid ' + pg.rasioSekarang.toFixed(1).replace('.', ',') + '× tagihan · ambang ' + String(pg.ambang).replace('.', ',') + '×' : 'Pengaman CC: tidak ada tagihan CC BCA')),
+    h('span', { class: 'row', style: 'gap:6px' }, h('b', { class: r.tagihanKredit ? 'neg' : '', style: 'white-space:nowrap' }, rp(r.tagihanKredit)), A.krOpen ? '▴' : '▾')),
+    A.krOpen ? h('div', { style: 'border-top:1px solid var(--tr);padding-top:4px' }, d.akun.filter((a) => a.tipe === 'kredit').map((a) => h('div', { class: 'row', style: 'min-height:40px;font-size:12px' }, h('span', null, a.nama), h('span', { class: 'neg' }, rp(Math.max(0, -r.perAkun[a.id])))))
+      , h('button', { class: 'btn ghost full', style: 'margin-top:6px', onclick: () => { A.tab = 'dompet'; A.dompetSeg = 'akun'; render(); } }, 'Lihat akun dan bayar tagihan')) : null,
+    pg.peringatan ? h('div', { class: 'err', style: 'padding-bottom:6px' }, 'Peringatan: saldo likuid di bawah ' + String(pg.ambang).replace('.', ',') + '× tagihan CC BCA.') : null));
+  const perhatian = [];
+  perhatian.push(rowLink(antBaru ? chip(String(antBaru), 'am') : chip('0'), 'Antrean email', antBaru ? 'menunggu review, saldo belum berubah' : 'kosong', () => { A.tab = 'transaksi'; A.trxSeg = 'antrean'; render(); }));
+  alerts.forEach((b) => perhatian.push(rowLink(statusChip(b.status), 'Alert anggaran · ' + b.nama, Math.round(b.persen * 100) + '% pagu', () => { A.tab = 'dompet'; A.dompetSeg = 'anggaran'; render(); })));
+  if (due.length) perhatian.push(rowLink(chip(String(due.length), 'am'), 'Sesuaikan saldo', due.slice(0, 3).map(akunNama).join(', ') + (due.length > 3 ? ' +' + (due.length - 3) : ''), () => { A.tab = 'dompet'; A.dompetSeg = 'akun'; render(); }));
+  out.push(card('', h('div', { class: 'lab' }, 'Perlu perhatian'), perhatian));
+  out.push(card('', h('div', { class: 'row' }, h('b', null, 'Arus kas · bulan ini'), h('span', { class: 'note' }, 'hanya pemasukan H')), h('div', { class: 'row', style: 'margin-top:8px;font:600 14px \"Plus Jakarta Sans\",Inter,system-ui,sans-serif' }, h('span', { class: 'pos' }, '+ ' + rp(ak.masukH)), h('span', { class: 'neg' }, '− ' + rp(ak.keluar))), ak.masukS ? h('div', { class: 'note', style: 'margin-top:4px' }, 'Pemasukan S (catatan): ' + rp(ak.masukS)) : null));
+  const kat = ang.baris.filter((b) => b.terpakai > 0).sort((a, b) => b.terpakai - a.terpakai);
+  const totKat = kat.reduce((s, b) => s + b.terpakai, 0);
+  out.push(card('', h('div', { class: 'row' }, h('b', null, 'Pengeluaran per kategori'), h('span', { class: 'note' }, 'bulan ini')), kat.length ? kat.slice(0, 6).map((b) => h('div', { style: 'margin-top:8px' }, h('div', { class: 'row', style: 'font-size:12px' }, h('span', null, b.nama), h('span', { class: 'mut' }, Math.round(b.terpakai / totKat * 100) + '% · ' + rp(b.terpakai))), h('div', { class: 'bar' }, h('i', { style: 'width:' + Math.round(b.terpakai / totKat * 100) + '%' })))) : h('div', { class: 'note', style: 'margin-top:6px' }, 'Belum ada pengeluaran bulan ini.')));
+  const tgAktif = d.target.filter((t) => !t.deleted && t.status === 'aktif');
+  const tgTot = tgAktif.reduce((s, t) => s + t.nominal_target, 0), tgKum = tgAktif.reduce((s, t) => s + P.ringkasTarget(t, d.transaksi).terkumpul, 0);
+  out.push(h('div', { class: 'grid2' },
+    h('button', { class: 'card', style: 'text-align:left', onclick: () => { A.tab = 'dompet'; A.dompetSeg = 'anggaran'; render(); } }, h('div', { class: 'lab' }, 'Anggaran'), h('div', { style: 'font:600 14px \"Plus Jakarta Sans\",Inter,system-ui,sans-serif;margin:2px 0 8px' }, Math.round(ang.persenTotal * 100) + '% terpakai'), barP(ang.persenTotal, P.statusPagu(ang.persenTotal)), h('div', { class: 'note', style: 'margin-top:8px' }, rp(ang.totalTerpakai) + ' / ' + rp(ang.totalPagu))),
+    h('button', { class: 'card', style: 'text-align:left', onclick: () => { A.tab = 'dompet'; A.dompetSeg = 'target'; render(); } }, h('div', { class: 'lab' }, 'Target'), h('div', { style: 'font:600 14px \"Plus Jakarta Sans\",Inter,system-ui,sans-serif;margin:2px 0 8px' }, tgAktif.length ? Math.round(tgKum / Math.max(1, tgTot) * 100) + '% terkumpul' : 'Belum ada target'), barP(tgTot ? tgKum / tgTot : 0), h('div', { class: 'note', style: 'margin-top:8px' }, tgAktif.length + ' target aktif'))));
+  const last = P.hidup(d.transaksi).slice().sort((a, b) => Date.parse(b.tanggal) - Date.parse(a.tanggal)).slice(0, 5);
+  out.push(card('', h('div', { class: 'row' }, h('b', null, 'Transaksi terakhir'), h('button', { class: 'btn', style: 'border:0;color:var(--em);background:transparent', onclick: () => { A.tab = 'transaksi'; A.trxSeg = 'riwayat'; render(); } }, 'Lihat semua')), last.length ? last.map(trxRow) : h('div', { class: 'note' }, 'Belum ada transaksi. Ketuk + untuk mencatat.')));
+  return out;
+}
+function rowLink(lead, title, sub, on) {
+  return h('button', { class: 'item', onclick: on }, h('span', { class: 'row', style: 'gap:12px;justify-content:flex-start' }, h('span', { style: 'min-width:28px' }, lead), h('span', null, h('div', { class: 't' }, title), h('div', { class: 's' }, sub))), h('span', { class: 'mut' }, '›'));
+}
+
+// ---------- TRANSAKSI ----------
+function trxRow(t) {
+  const trfAdmin = P.hidup(A.d.transaksi).find((x) => x.induk_id === t.id);
+  let judul, sub, amt, cls = '';
+  if (t.jenis === 'transfer') { judul = 'Transfer · ' + akunNama(t.akun_id) + ' → ' + akunNama(t.akun_tujuan_id); sub = 'Tidak memotong pagu · ' + tglPendek(t.tanggal) + (trfAdmin ? ' · admin ' + rp(trfAdmin.nominal) : ''); amt = rp(t.nominal); }
+  else if (t.jenis === 'penyesuaian') { judul = 'Penyesuaian saldo · ' + akunNama(t.akun_id); sub = 'Bukan pengeluaran · ' + tglPendek(t.tanggal); amt = (t.nominal > 0 ? '+ ' : '− ') + rp(Math.abs(t.nominal)).replace('Rp', 'Rp'); cls = t.nominal > 0 ? 'pos' : 'neg'; }
+  else if (t.jenis === 'pemasukan') { judul = (t.keterangan || katNama(t.kategori_id) || 'Pemasukan') ; sub = katNama(t.kategori_id) + ' · ' + akunNama(t.akun_id) + ' · ' + tglPendek(t.tanggal); amt = '+ ' + rp(t.nominal); cls = 'pos'; }
+  else if (t.jenis === 'refund') { judul = 'Refund · ' + (t.keterangan || katNama(t.kategori_id)); sub = akunNama(t.akun_id) + ' · ' + tglPendek(t.tanggal); amt = '+ ' + rp(t.nominal); cls = 'pos'; }
+  else { judul = t.keterangan || katNama(t.kategori_id) || 'Pengeluaran'; sub = katNama(t.kategori_id) + ' · ' + akunNama(t.akun_id) + ' · ' + tglPendek(t.tanggal); amt = '− ' + rp(t.nominal); cls = 'neg'; }
+  return h('button', { class: 'item', onclick: () => bukaModal({ type: 'detailTrx', id: t.id }) },
+    h('span', { style: 'min-width:0' }, h('div', { class: 't' }, judul, t.jenis === 'pemasukan' ? h('span', { style: 'margin-left:6px' }, chip(t.tag, t.tag === 'S' ? 'am' : 'em')) : null, t.asal === 'terjadwal' ? h('span', { style: 'margin-left:6px' }, chip('terjadwal')) : null), h('div', { class: 's' }, sub)),
+    h('span', { class: 'amt ' + cls }, amt));
+}
+function vTransaksi() {
+  const d = A.d, antBaru = d.antrean.filter((k) => !k.deleted && k.status === 'baru').length;
+  const out = [h('div', { class: 'top' }, h('h1', null, 'Transaksi'))];
+  out.push(seg([['riwayat', 'Riwayat'], ['antrean', 'Antrean' + (antBaru ? ' (' + antBaru + ')' : '')]], A.trxSeg, (k) => { A.trxSeg = k; render(); }));
+  if (A.trxSeg === 'antrean') return out.concat(vAntrean());
+  const f = A.filt;
+  out.push(h('input', { class: 'field', 'data-k': 'cari', type: 'search', placeholder: 'Cari keterangan, kategori, akun, nominal, atau id', value: f.cari, oninput: (e) => { f.cari = e.target.value; render(); } }));
+  out.push(h('div', { class: 'chips' }, [['', 'Semua'], ['pengeluaran', 'Pengeluaran'], ['pemasukan', 'Pemasukan'], ['transfer', 'Transfer'], ['penyesuaian', 'Penyesuaian']].map(([k, t]) => h('button', { class: 'pick', 'aria-pressed': f.jenis === k, onclick: () => { f.jenis = k; if (k !== 'pemasukan') f.tag = f.tag; render(); } }, t)), ['H', 'S'].map((k) => h('button', { class: 'pick' + (k === 'S' ? ' s' : ''), 'aria-pressed': f.tag === k, onclick: () => { f.tag = f.tag === k ? '' : k; if (f.tag) f.jenis = 'pemasukan'; render(); } }, 'Tag ' + k))));
+  const q = f.cari.trim().toLowerCase();
+  let list = P.hidup(d.transaksi).filter((t) => (!f.jenis || t.jenis === f.jenis) && (!f.tag || t.tag === f.tag));
+  if (q) list = list.filter((t) => [t.keterangan, katNama(t.kategori_id), akunNama(t.akun_id), akunNama(t.akun_tujuan_id), String(t.nominal), t.id, t.catatan].join(' ').toLowerCase().includes(q));
+  list.sort((a, b) => Date.parse(b.tanggal) - Date.parse(a.tanggal));
+  const masuk = list.filter((t) => t.jenis === 'pemasukan').reduce((s, t) => s + t.nominal, 0);
+  const keluar = list.reduce((s, t) => s + (t.jenis === 'pengeluaran' ? t.nominal : t.jenis === 'refund' ? -t.nominal : 0), 0);
+  out.push(card('fin', h('div', { class: 'note' }, 'Ringkasan hasil filter · ' + list.length + ' transaksi'), h('div', { class: 'row', style: 'margin-top:4px;font:600 14px \"Plus Jakarta Sans\",Inter,system-ui,sans-serif' }, h('span', { class: 'pos' }, '+ ' + rp(masuk)), h('span', { class: 'neg' }, '− ' + rp(keluar)))));
+  if (!list.length) out.push(card('', h('div', { class: 'note' }, 'Tidak ada transaksi yang cocok.')));
+  let tglAktif = '';
+  list.slice(0, 200).forEach((t) => { const tg = P.tglWIB(t.tanggal); if (tg !== tglAktif) { tglAktif = tg; out.push(h('div', { class: 'hd' }, tglPanjang(tg))); } out.push(card('', trxRow(t))); });
+  if (list.length > 200) out.push(h('div', { class: 'note' }, 'Menampilkan 200 terbaru. Persempit dengan pencarian.'));
+  return out;
+}
+
+// ---------- ANTREAN ----------
+function vAntrean() {
+  const d = A.d, out = [];
+  const baru = d.antrean.filter((k) => !k.deleted && k.status === 'baru').sort((a, b) => (a.template === 'terjadwal_autodebet') - (b.template === 'terjadwal_autodebet'));
+  const abaikan = d.antrean.filter((k) => !k.deleted && k.status === 'diabaikan');
+  out.push(card('', h('div', { class: 'note' }, 'Kartu Antrean tidak mengubah saldo sampai kamu menyetujuinya. Pembacaan email otomatis belum tersambung di versi ini.'), h('div', { class: 'row', style: 'margin-top:8px' }, btn('Catat tagihan CC BCA', 'ghost', () => bukaModal({ type: 'tagihanCC' })))));
+  const ring = P.ringkasSetujuiSemua(baru);
+  if (!baru.length) out.push(card('', h('b', null, 'Antrean kosong'), h('div', { class: 'note' }, 'Kartu dari email dan kartu Autodebet CC BCA akan muncul di sini.')));
+  baru.forEach((k) => out.push(kartuAntrean(k)));
+  if (ring.jumlah) out.push(card('', h('button', { class: 'btn pri full', onclick: () => bukaModal({ type: 'setujuiSemua' }) }, 'Setujui semua · ' + ring.jumlah + ' kartu · ' + rp(ring.total)), h('div', { class: 'note', style: 'margin-top:6px' }, 'Hanya kartu lengkap, tanpa tanda duplikat, tanpa kartu terjadwal. Ada konfirmasi sebelum disimpan.')));
+  if (abaikan.length) { out.push(h('div', { class: 'hd' }, 'Diabaikan')); abaikan.forEach((k) => out.push(card('', h('div', { class: 'row' }, h('span', null, h('div', { class: 't' }, k.keterangan || 'Tanpa keterangan'), h('div', { class: 's' }, rp(k.nominal || 0))), btn('Pulihkan', '', () => aksiBaru(() => P.abaikanKartu(k, false, ctx()))))))); }
+  return out;
+}
+function kartuAntrean(k) {
+  const d = A.d, kurang = P.kurangKartu(k), auto = k.template === 'terjadwal_autodebet', edit = A.antEdit[k.id];
+  const sel = (val, opts, on) => h('select', { class: 'field', onchange: (e) => on(e.target.value) }, h('option', { value: '' }, 'Pilih…'), opts.map(([v, t]) => h('option', Object.assign({ value: v }, v === val ? { selected: true } : {}), t)));
+  const mut = (f) => { f(); k.updated_at = P.isoWIB(); k.rev = (k.rev || 1) + 1; k.kurang = P.kurangKartu(k); simpan(); render(); };
+  const body = [
+    h('div', { class: 'row' }, h('div', { class: 'chips' }, auto ? [chip('Terjadwal', 'dash'), chip('Tanpa email')] : [chip(k.jenis), k.template ? chip(k.template) : null, kurang.length ? chip('Tidak lengkap', 'am') : chip('Lengkap', 'em'), k.tanda_duplikat ? chip('Mungkin duplikat', 'am') : null]), h('b', null, rp(k.nominal || 0))),
+    h('div', { class: 't', style: 'margin-top:6px;font-weight:600' }, k.keterangan || 'Tanpa keterangan'),
+    h('div', { class: 'note' }, k.jenis === 'transfer' ? akunNama(k.akun_id) + ' → ' + akunNama(k.akun_tujuan_id) : (k.kategori_id ? katNama(k.kategori_id) : 'Kategori belum dipilih') + ' · ' + akunNama(k.akun_id)),
+    k.tanggal_transaksi ? h('div', { class: 'note' }, (auto ? 'Jatuh tempo ' : '') + tglPendek(k.tanggal_transaksi)) : null,
+    k.catatan ? h('div', { class: 'note' }, k.catatan) : null,
+  ];
+  if (auto) body.push(h('div', { class: 'note', style: 'margin-top:6px' }, 'Tanpa email bukti. Nominal = tagihan − pembayaran manual yang sudah tercatat. Setujui hanya setelah saldo BCA terlihat berkurang.'), h('label', { class: 'row', style: 'justify-content:flex-start;gap:10px;min-height:44px' }, h('input', { type: 'checkbox', checked: !!A.antEdit['ok_' + k.id], onchange: (e) => { A.antEdit['ok_' + k.id] = e.target.checked; render(); }, style: 'width:22px;height:22px' }), h('span', { style: 'font-size:13px' }, 'Saldo BCA sudah berkurang')));
+  if (edit || kurang.length) {
+    body.push(h('div', { class: 'col', style: 'margin-top:8px' },
+      k.jenis !== 'transfer' ? field('Kategori / sumber', sel(k.kategori_id, d.kategori.filter((x) => !x.sistem && x.jenis === (k.jenis === 'pemasukan' ? 'pemasukan' : 'pengeluaran')).map((x) => [x.id, x.nama]), (v) => mut(() => { k.kategori_id = v; }))) : null,
+      field(k.jenis === 'transfer' ? 'Dari' : 'Akun', sel(k.akun_id, d.akun.filter((a) => k.jenis !== 'transfer' || a.tipe === 'likuid').map((a) => [a.id, a.nama]), (v) => mut(() => { k.akun_id = v; }))),
+      k.jenis === 'transfer' ? field('Ke', sel(k.akun_tujuan_id, d.akun.filter((a) => a.id !== k.akun_id).map((a) => [a.id, a.nama]), (v) => mut(() => { k.akun_tujuan_id = v; }))) : null,
+      k.jenis === 'pemasukan' ? field('Tag', seg([['H', 'H'], ['S', 'S']], k.tag || '', (v) => mut(() => { k.tag = v; }))) : null));
+  }
+  const aksi = [];
+  if (k.tanda_duplikat) {
+    aksi.push(btn('Gabung', 'ghost', () => aksiBaru(() => { k.status = 'digabung'; const t = d.transaksi.find((x) => x.id === k.duplikat_dengan_id); if (t) t.bukti_email_ids = [t.bukti_email_ids, k.gmail_message_id || k.id].filter(Boolean).join(','); toast('Digabung sebagai bukti, tidak menambah transaksi'); })));
+    aksi.push(btn('Tetap catat', 'pri', () => setujui(k, { tetapCatat: true })));
+  } else {
+    aksi.push(btn(auto ? 'Setujui saat terdebet' : kurang.length ? 'Lengkapi dulu' : 'Setujui', kurang.length || (auto && !A.antEdit['ok_' + k.id]) ? '' : 'pri', () => setujui(k, { konfirmasiTerdebet: !!A.antEdit['ok_' + k.id] }), { disabled: kurang.length > 0 || (auto && !A.antEdit['ok_' + k.id]), style: 'flex:2' }));
+  }
+  aksi.push(btn(edit ? 'Selesai' : 'Edit', '', () => { A.antEdit[k.id] = !A.antEdit[k.id]; render(); }, { style: 'flex:1' }));
+  aksi.push(btn('Abaikan', '', () => aksiBaru(() => { P.abaikanKartu(k, true, ctx()); toast('Kartu diabaikan'); }), { style: 'flex:1' }));
+  body.push(h('div', { class: 'grid2', style: 'margin-top:10px' }, aksi));
+  return card(auto ? '' : kurang.length ? 'am' : '', body);
+}
+function setujui(k, opsi) {
+  const r = P.setujuiKartu(k, ctx(), opsi);
+  if (!r.ok) { toast(r.galat[0]); return; }
+  r.baris.forEach((b) => { b.device_id = dev(); });
+  A.d.transaksi.push(...r.baris); P.sebagianSetuju(k, r.transaksiId, ctx()); delete A.antEdit['ok_' + k.id];
+  simpan();
+  toast('Disetujui · saldo diperbarui', () => { aksiBaru(() => { P.tandaiHapus(A.d.transaksi, r.transaksiId, true, ctx()); k.status = 'baru'; k.transaksi_id = ''; }); });
+}
+
+// ---------- DOMPET ----------
+function vDompet() {
+  const out = [h('div', { class: 'top' }, h('h1', null, 'Dompet'))];
+  out.push(seg([['akun', 'Akun'], ['anggaran', 'Anggaran'], ['target', 'Target']], A.dompetSeg, (k) => { A.dompetSeg = k; A.akunId = null; render(); }));
+  if (A.dompetSeg === 'anggaran') return out.concat(vAnggaran());
+  if (A.dompetSeg === 'target') return out.concat(vTarget());
+  if (A.akunId) return out.concat(vAkunDetail());
+  return out.concat(vAkun());
+}
+function vAkun() {
+  const d = A.d, r = ringkas(), due = new Set(P.pengingatSaldo(d.akun.filter((a) => a.saldo_diisi), Date.now(), d.pengaturan.interval_pengingat_saldo_hari));
+  const baris = (a) => h('button', { class: 'item', onclick: () => { A.akunId = a.id; A.adj = ''; render(); } },
+    h('span', null, h('div', { class: 't' }, a.nama, !a.punya_email ? h('span', { style: 'margin-left:6px' }, chip('tanpa email', 'dash')) : null, !a.saldo_diisi ? h('span', { style: 'margin-left:6px' }, chip('saldo awal belum diisi', 'am')) : due.has(a.id) ? h('span', { style: 'margin-left:6px' }, chip('perlu dicek', 'am')) : null),
+      h('div', { class: 's' }, a.terakhir_dicek ? 'dicek ' + tglPendek(a.terakhir_dicek) : 'belum pernah dicek')),
+    h('span', { class: 'amt ' + (a.tipe === 'kredit' && r.perAkun[a.id] < 0 ? 'neg' : '') }, a.tipe === 'kredit' ? rp(Math.max(0, -r.perAkun[a.id])) : rp(r.perAkun[a.id])));
+  return [
+    h('div', { class: 'grid2' }, btn('Transfer', '', () => openQuick('transfer')), btn('Bayar tagihan', 'ghost', () => openQuick('transfer', { akunTujuan: 'akun_ccbca' }))),
+    card('', h('div', { class: 'row' }, h('b', null, 'Likuid'), h('span', { class: 'amt' }, rp(r.totalLikuid))), d.akun.filter((a) => a.tipe === 'likuid').map(baris)),
+    card('', h('div', { class: 'row' }, h('b', null, 'Kredit · tagihan'), h('span', { class: 'amt neg' }, rp(r.tagihanKredit))), d.akun.filter((a) => a.tipe === 'kredit').map(baris)),
+  ];
+}
+function vAkunDetail() {
+  const d = A.d, a = d.akun.find((x) => x.id === A.akunId), saldo = P.saldoAkun(a, d.transaksi), kredit = a.tipe === 'kredit';
+  const tampil = kredit ? Math.max(0, -saldo) : saldo;
+  const out = [h('button', { class: 'btn', style: 'align-self:flex-start', onclick: () => { A.akunId = null; render(); } }, '‹ Akun')];
+  out.push(card('fin', h('div', { class: 'row' }, h('b', null, a.nama), h('span', null, !a.punya_email ? chip('tanpa email', 'dash') : chip('email terhubung'))), h('div', { class: 'lab', style: 'margin-top:6px' }, kredit ? 'Tagihan berjalan' : 'Saldo tercatat'), h('div', { class: 'big' }, rp(tampil)), h('div', { class: 'note' }, a.terakhir_dicek ? 'Terakhir dicek ' + tglPendek(a.terakhir_dicek) : 'Belum pernah dicek')));
+  const aksiRow = [btn(kredit ? 'Bayar tagihan' : 'Transfer / Top-up', 'ghost', () => openQuick('transfer', kredit ? { akunTujuan: a.id } : { akunTujuan: a.id === 'akun_bca' ? '' : a.id, akun: a.id === 'akun_bca' ? a.id : undefined }))];
+  out.push(h('div', { class: 'grid2' }, aksiRow, btn(a.saldo_diisi ? 'Ubah saldo awal' : 'Isi saldo awal', a.saldo_diisi ? '' : 'pri', () => bukaModal({ type: 'saldoAwal', id: a.id }))));
+  const sebenarnya = A.adj === '' ? null : parseInt(A.adj, 10);
+  const selisih = sebenarnya === null || isNaN(sebenarnya) ? null : (kredit ? -sebenarnya : sebenarnya) - saldo;
+  out.push(card('', h('b', null, 'Sesuaikan saldo'), h('div', { class: 'note' }, kredit ? 'Masukkan tagihan sebenarnya saat ini.' : 'Masukkan saldo sebenarnya dari aplikasi bank/e-wallet.'),
+    h('input', { class: 'field', 'data-k': 'adj', inputmode: 'numeric', placeholder: kredit ? 'Tagihan sebenarnya' : 'Saldo sebenarnya', value: A.adj, style: 'margin-top:8px', oninput: (e) => { A.adj = e.target.value.replace(/\D/g, '').slice(0, 12); render(); } }),
+    selisih !== null ? h('div', { class: selisih === 0 ? 'note' : 'wrn', style: 'margin-top:6px' }, selisih === 0 ? 'Cocok. Hanya waktu cek yang diperbarui.' : 'Selisih ' + (selisih > 0 ? '+ ' : '− ') + rp(Math.abs(selisih)) + ' akan dicatat sebagai Penyesuaian saldo (tidak memotong pagu).') : null,
+    h('div', { class: 'grid2', style: 'margin-top:8px' }, btn('Cocok', 'ghost', () => aksiBaru(() => { P.sesuaikanSaldo(a, d.transaksi, saldo, ctx()); toast(a.nama + ' dicek, saldo cocok'); }), { style: 'flex:1' }),
+      btn('Simpan penyesuaian', 'pri', () => { const r = P.sesuaikanSaldo(a, d.transaksi, kredit ? -sebenarnya : sebenarnya, ctx()); if (r.baris) { r.baris.device_id = dev(); d.transaksi.push(r.baris); } A.adj = ''; simpan(); toast(r.selisih === 0 ? 'Cocok, tidak ada selisih' : 'Penyesuaian ' + rp(Math.abs(r.selisih)) + ' dicatat', r.baris ? () => aksiBaru(() => P.tandaiHapus(d.transaksi, r.baris.id, true, ctx())) : null); }, { disabled: selisih === null || selisih === 0, style: 'flex:2' }))));
+  const mut = P.hidup(d.transaksi).filter((t) => t.akun_id === a.id || t.akun_tujuan_id === a.id).sort((x, y) => Date.parse(y.tanggal) - Date.parse(x.tanggal)).slice(0, 30);
+  out.push(card('', h('b', null, 'Mutasi terakhir'), mut.length ? mut.map(trxRow) : h('div', { class: 'note', style: 'margin-top:6px' }, 'Belum ada mutasi.')));
+  return out;
+}
+function vAnggaran() {
+  const d = A.d, ym = A.ym, a = P.anggaranBulan(ym, d, today()), r = ringkas(), pg = P.pengamanCC(r, d.pengaturan.rasio_pengaman_cc), skrg = P.bulanWIB(new Date());
+  const out = [h('div', { class: 'row' }, btn('‹', '', () => { A.ym = P.tambahBulan(ym, -1); render(); }, { 'aria-label': 'Bulan sebelumnya' }), h('b', null, bulanNama(ym)), btn('›', '', () => { A.ym = P.tambahBulan(ym, 1); render(); }, { 'aria-label': 'Bulan berikutnya', disabled: ym >= skrg }))];
+  out.push(card('fin', h('div', { class: 'row' }, h('span', { class: 'lab' }, 'Total ber-pagu'), a.belumFinal ? chip('data belum final', 'am') : null), h('div', { class: 'big', style: 'font-size:26px' }, rp(a.totalTerpakai) + ' / ' + rp(a.totalPagu)), h('div', { style: 'margin-top:8px' }, barP(a.persenTotal, P.statusPagu(a.persenTotal))), h('div', { class: 'note', style: 'margin-top:6px' }, 'Hanya pengeluaran. Transfer, bayar tagihan, dan penyesuaian saldo tidak dihitung.')));
+  out.push(card(pg.peringatan ? 'warn' : '', h('div', { class: 'row' }, h('b', null, 'Pengaman CC'), pg.tagihan ? (pg.peringatan ? chip('waspada', 'co') : chip('aman', 'em')) : chip('tidak ada tagihan')), h('div', { class: 'note' }, pg.tagihan ? 'Saldo likuid ' + pg.rasioSekarang.toFixed(1).replace('.', ',') + '× tagihan CC BCA (ambang ' + String(pg.ambang).replace('.', ',') + '×)' : 'Tagihan CC BCA Rp 0')));
+  a.baris.forEach((b) => {
+    if (b.kelompok === 'ber_pagu') {
+      out.push(card('', h('div', { class: 'row' }, h('b', null, b.nama), h('span', { class: 'row', style: 'gap:6px' }, b.sumber_pagu === 'asumsi' ? chip('asumsi', 'dash') : null, statusChip(b.status))),
+        h('div', { style: 'margin:8px 0' }, barP(b.persen, b.status)),
+        h('div', { class: 'row', style: 'font-size:12px' }, h('span', null, rp(b.terpakai) + ' / ' + rp(b.pagu)), h('span', { class: 'mut' }, 'sisa ' + rp(b.sisa))),
+        b.bolehPerHari !== null ? h('div', { class: 'note', style: 'margin-top:4px' }, 'Boleh dipakai/hari ' + rp(b.bolehPerHari)) : null,
+        h('div', { style: 'margin-top:6px' }, btn('Atur pagu', '', () => bukaModal({ type: 'pagu', id: b.kategori_id }), { style: 'min-height:40px' }))));
+    } else if (b.kelompok === 'investasi') {
+      out.push(card('', h('div', { class: 'row' }, h('b', null, 'Investasi'), chip('setoran ke Target')), h('div', { style: 'margin:8px 0' }, barP(b.persen)), h('div', { class: 'row', style: 'font-size:12px' }, h('span', null, rp(b.realisasi) + ' / ' + rp(b.pagu || 0)), h('span', { class: 'mut' }, 'target setoran')), h('div', { style: 'margin-top:6px' }, btn('Atur target setoran', '', () => bukaModal({ type: 'pagu', id: b.kategori_id }), { style: 'min-height:40px' }))));
+    } else if (b.terpakai > 0) {
+      out.push(card('', h('div', { class: 'row' }, h('b', null, b.nama), chip('tanpa pagu')), h('div', { class: 'note' }, rp(b.terpakai) + ' bulan ini')));
+    }
+  });
+  out.push(h('div', { class: 'note' }, 'Pagu awal adalah asumsi. Saran pagu dari AI belum tersedia di versi ini (aktif setelah ≥ 28 hari data).'));
+  return out;
+}
+function vTarget() {
+  const d = A.d, list = d.target.filter((t) => !t.deleted);
+  const out = [btn('+ Buat target', 'pri', () => bukaModal({ type: 'targetBaru' }))];
+  if (!list.length) out.push(card('', h('b', null, 'Belum ada target'), h('div', { class: 'note' }, 'Setoran kategori Investasi yang ditautkan ke target menambah progres otomatis.')));
+  list.forEach((t) => { const r = P.ringkasTarget(t, d.transaksi, today());
+    out.push(card('', h('div', { class: 'row' }, h('b', null, t.nama), chip(t.status)), h('div', { style: 'margin:8px 0' }, barP(r.persen)), h('div', { class: 'row', style: 'font-size:12px' }, h('span', null, rp(r.terkumpul) + ' / ' + rp(t.nominal_target)), h('span', { class: 'mut' }, 'sisa ' + rp(r.sisa))), r.perBulan !== null && t.status === 'aktif' ? h('div', { class: 'note', style: 'margin-top:4px' }, 'Setoran per bulan ' + rp(r.perBulan) + ' (' + r.bulanSisa + ' bulan sampai tenggat)') : null,
+      h('div', { style: 'margin-top:6px' }, btn(t.status === 'aktif' ? 'Arsipkan' : 'Aktifkan', '', () => aksiBaru(() => { t.status = t.status === 'aktif' ? 'arsip' : 'aktif'; t.updated_at = P.isoWIB(); t.rev = (t.rev || 1) + 1; }), { style: 'min-height:40px' })))); });
+  return out;
+}
+
+// ---------- QUICK INPUT ----------
+const MODE = { pengeluaran: 'Pengeluaran', pemasukan: 'Pemasukan', transfer: 'Transfer' };
+function qBaru(mode, pre) {
+  const q = { mode, teks: '', nominal: '', kategori: '', sumber: '', tag: 'H', akun: A.d.pengaturan.akun_default, akunTujuan: '', tanggal: today(), admin: '', saluran: '', keterangan: '', catatan: '', targetId: '', detail: false, manual: {}, auto: {}, saran: {}, catParser: [], editId: null, pick: null, cobaSimpan: false };
+  if (pre) for (const k in pre) if (pre[k] !== undefined) q[k] = pre[k];
+  return q;
+}
+function openQuick(mode, pre) { A.q = qBaru(mode, pre); if (mode === 'transfer') qRute(); render(); }
+function qDariTrx(t) {
+  const d = A.d, adm = P.hidup(d.transaksi).find((x) => x.induk_id === t.id);
+  return qBaru(t.jenis, { editId: t.id, nominal: String(t.nominal), kategori: t.jenis === 'pengeluaran' ? t.kategori_id : '', sumber: t.jenis === 'pemasukan' ? t.kategori_id : '', tag: t.tag || 'H', akun: t.akun_id, akunTujuan: t.akun_tujuan_id || '', tanggal: P.tglWIB(t.tanggal), admin: adm ? String(adm.nominal) : '', saluran: t.saluran || '', keterangan: t.keterangan || '', catatan: t.catatan || '', targetId: t.target_id || '', detail: !!(t.keterangan || t.catatan) });
+}
+const QF = { nominal: 'nominal', akun_id: 'akun', akun_tujuan_id: 'akunTujuan', tanggal: 'tanggal', biaya_admin: 'admin', saluran: 'saluran', keterangan: 'keterangan' };
+function qParser() {
+  const q = A.q; if (q.editId) return;
+  const hasil = P.parseKetikCepat(q.teks, q.mode, { akunList: A.d.akun, kategori: A.d.kategori, hariIni: today() });
+  const reset = { nominal: '', akun: A.d.pengaturan.akun_default, akunTujuan: '', tanggal: today(), admin: '', saluran: '', keterangan: '', kategori: '', sumber: '' };
+  for (const f of Object.keys(q.auto)) if (!q.manual[f]) q[f] = reset[f];
+  q.auto = {};
+  for (const f of hasil.terisi) {
+    let key = QF[f]; if (f === 'kategori_id') key = q.mode === 'pemasukan' ? 'sumber' : 'kategori';
+    if (!key || q.manual[key]) continue;
+    const v = hasil.field[f]; q[key] = typeof v === 'number' ? String(v) : v; q.auto[key] = true;
+  }
+  q.saran = hasil.saran; q.catParser = hasil.catatan;
+  if (q.mode === 'transfer') qRute();
+}
+function qRute() { const q = A.q; if (!q.akun || !q.akunTujuan) return; const b = P.biayaRute(A.d.transaksi, q.akun, q.akunTujuan); if (!q.manual.admin && b.biaya_admin !== '' && !q.auto.admin) q.admin = String(b.biaya_admin); if (!q.manual.saluran && b.saluran && !q.auto.saluran) q.saluran = b.saluran; }
+function qSet(k, v) { const q = A.q; q[k] = v; q.manual[k] = true; delete q.auto[k]; if ((k === 'akun' || k === 'akunTujuan') && q.mode === 'transfer') { q.manual.admin = false; q.manual.saluran = false; q.admin = ''; q.saluran = ''; qRute(); } render(); }
+function qIsi() {
+  const q = A.q, nominal = parseInt(q.nominal || '0', 10), t = A.d.transaksi;
+  const base = { jenis: q.mode, nominal, akun_id: q.akun, akun_tujuan_id: q.akunTujuan, kategori_id: q.mode === 'pemasukan' ? q.sumber : q.kategori, tag: q.mode === 'pemasukan' ? q.tag : '', biaya_admin: q.admin ? parseInt(q.admin, 10) : 0 };
+  const v = P.validasiTransaksi(base, A.d.akun);
+  if (q.mode === 'pemasukan' && base.akun_id) { const a = A.d.akun.find((x) => x.id === base.akun_id); if (a && a.tipe === 'kredit') { v.ok = false; v.galat.push('Pemasukan masuk ke akun likuid.'); } }
+  const warn = P.peringatanSaldo(base, A.d.akun, t);
+  const tglISO = q.tanggal === today() ? P.isoWIB() : q.tanggal + 'T12:00:00+07:00';
+  if (base.akun_id && P.bergeserPenyesuaian(t, base.akun_id, tglISO)) warn.push('Tanggal ini sebelum penyesuaian saldo terakhir: saldo sekarang akan bergeser, pertimbangkan Sesuaikan ulang.');
+  return { base, v, warn, tglISO, nominal };
+}
+function qSimpan() {
+  const q = A.q, d = A.d, { base, v, tglISO, nominal } = qIsi();
+  q.cobaSimpan = true; if (!v.ok) { render(); return; }
+  const asal = q.teks.trim() ? 'ketik_cepat' : 'manual';
+  if (q.editId) {
+    const t = d.transaksi.find((x) => x.id === q.editId), ts = P.isoWIB(); const ket = q.keterangan.trim();
+    const tglBaru = q.tanggal === P.tglWIB(t.tanggal) ? t.tanggal : tglISO;
+    Object.assign(t, { nominal, tanggal: tglBaru, akun_id: q.akun, keterangan: ket, catatan: q.catatan, updated_at: ts, rev: (t.rev || 1) + 1, device_id: dev() });
+    if (q.mode === 'pengeluaran') t.kategori_id = q.kategori; if (q.mode === 'pemasukan') { t.kategori_id = q.sumber; t.tag = q.tag; }
+    if (q.mode === 'transfer') {
+      t.akun_tujuan_id = q.akunTujuan; t.saluran = q.saluran;
+      const adm = d.transaksi.find((x) => x.induk_id === t.id), na = q.admin ? parseInt(q.admin, 10) : 0;
+      if (adm && na > 0) Object.assign(adm, { nominal: na, akun_id: t.akun_id, tanggal: t.tanggal, deleted: false, updated_at: ts, rev: (adm.rev || 1) + 1 });
+      else if (adm) { adm.deleted = true; adm.updated_at = ts; adm.rev = (adm.rev || 1) + 1; }
+      else if (na > 0) d.transaksi.push(P.barisTransaksi({ jenis: 'pengeluaran', tanggal: t.tanggal, nominal: na, akun_id: t.akun_id, kategori_id: 'kat_biayaadmin', keterangan: 'Biaya admin', induk_id: t.id }, ctx()));
+    }
+    A.q = null; simpan(); toast('Perubahan disimpan'); return;
+  }
+  let baris;
+  if (q.mode === 'transfer') {
+    const r = P.buatTransfer({ tanggal: tglISO, nominal, akun_id: q.akun, akun_tujuan_id: q.akunTujuan, biaya_admin: base.biaya_admin, saluran: q.saluran, keterangan: q.keterangan.trim(), catatan: q.catatan, asal }, ctx());
+    if (!r.ok) { toast(r.galat[0]); return; } baris = r.baris;
+  } else {
+    let targetId = q.targetId;
+    if (q.mode === 'pengeluaran' && q.kategori === 'kat_investasi' && !targetId) { const ak = d.target.filter((x) => !x.deleted && x.status === 'aktif'); if (ak.length === 1) targetId = ak[0].id; }
+    baris = [P.barisTransaksi({ jenis: q.mode, tanggal: tglISO, nominal, akun_id: q.akun, kategori_id: base.kategori_id, tag: base.tag, keterangan: q.keterangan.trim(), catatan: q.catatan, target_id: q.mode === 'pengeluaran' && q.kategori === 'kat_investasi' ? targetId : '', asal }, ctx())];
+  }
+  baris.forEach((b) => { b.device_id = dev(); }); d.transaksi.push(...baris);
+  const id = baris[0].id; A.q = null; simpan();
+  toast('Tersimpan · ' + MODE[base.jenis], () => aksiBaru(() => P.tandaiHapus(d.transaksi, id, true, ctx())));
+}
+function vQuick() {
+  const q = A.q, d = A.d, edit = !!q.editId;
+  const mark = (k) => (q.auto[k] ? h('i', { class: 'm', title: 'diisi dari ketik cepat' }) : null);
+  if (q.pick) {
+    const asal = q.pick === 'asal';
+    return h('div', { class: 'sheet' }, h('div', { class: 'row' }, h('h2', { style: 'font-size:18px' }, asal ? 'Akun asal' : 'Akun tujuan'), btn('Batal', '', () => { q.pick = null; render(); })),
+      d.akun.filter((a) => a.aktif !== false).map((a) => { const mati = asal ? a.tipe === 'kredit' : a.id === q.akun; const alasan = asal ? (a.tipe === 'kredit' ? 'Hanya bisa jadi tujuan' : '') : (a.id === q.akun ? 'Sudah jadi akun asal' : a.tipe === 'kredit' ? 'Tagihan' : '');
+        return h('button', { class: 'item', disabled: mati, style: mati ? 'opacity:.45' : '', onclick: () => { qSet(asal ? 'akun' : 'akunTujuan', a.id); q.pick = null; render(); } }, h('span', null, h('div', { class: 't' }, a.nama), h('div', { class: 's' }, alasan || (a.tipe === 'kredit' ? 'kredit' : 'likuid'))), (asal ? q.akun : q.akunTujuan) === a.id ? h('span', { class: 'pos' }, '✓') : null); }));
+  }
+  const { v, warn, nominal } = qIsi();
+  const els = [];
+  els.push(h('div', { class: 'row' }, h('h2', { style: 'font-size:18px' }, edit ? 'Ubah transaksi' : 'Quick Input'), btn('Tutup', '', () => { A.q = null; render(); })));
+  if (!edit) els.push(seg(Object.entries(MODE), q.mode, (m) => { const keep = { teks: q.teks, tanggal: q.tanggal }; A.q = qBaru(m, keep); qParser(); render(); }));
+  if (!edit) {
+    els.push(h('input', { class: 'field', 'data-k': 'teks', placeholder: 'Ketik cepat: makan 25rb pakai gopay', autocomplete: 'off', value: q.teks, oninput: (e) => { q.teks = e.target.value; qParser(); render(); } }));
+    if (q.saran.pindahMode && q.saran.pindahMode !== q.mode) els.push(h('div', null, h('button', { class: 'pick', onclick: () => { const keep = { teks: q.teks, tanggal: q.tanggal }; A.q = qBaru(q.saran.pindahMode, keep); qParser(); render(); } }, 'Pindah ke ' + MODE[q.saran.pindahMode] + ' ›')));
+    if (q.mode === 'pemasukan' && q.saran.tagS && q.tag !== 'S') els.push(h('div', null, h('button', { class: 'pick s', onclick: () => qSet('tag', 'S') }, 'Tandai sebagai S?')));
+    q.catParser.forEach((c) => els.push(h('div', { class: 'wrn' }, c)));
+  }
+  const fmt = nominal ? nominal.toLocaleString('id-ID') : '0';
+  els.push(h('div', null, h('div', { class: 'row' }, h('span', { class: 'lab' }, 'Nominal'), q.auto.nominal ? chip('dari ketik cepat', 'dash') : null), h('div', { class: 'nom' }, 'Rp ' + fmt), h('input', { class: 'nomin field', 'data-k': 'nomin', inputmode: 'numeric', placeholder: 'Rp 0', value: nominal ? fmt : '', style: 'height:56px', oninput: (e) => qSet('nominal', e.target.value.replace(/\D/g, '').replace(/^0+/, '').slice(0, 12)) })));
+  if (q.mode === 'pengeluaran') els.push(field('Kategori', h('div', { class: 'chips' }, d.kategori.filter((k) => k.jenis === 'pengeluaran' && !k.sistem && k.aktif !== false).map((k) => h('button', { class: 'pick', 'aria-pressed': q.kategori === k.id, onclick: () => qSet('kategori', k.id) }, k.nama, q.auto.kategori && q.kategori === k.id ? h('i', { class: 'm' }) : null)))));
+  if (q.mode === 'pemasukan') {
+    els.push(field('Sumber', h('div', { class: 'chips' }, d.kategori.filter((k) => k.jenis === 'pemasukan').map((k) => h('button', { class: 'pick', 'aria-pressed': q.sumber === k.id, onclick: () => qSet('sumber', k.id) }, k.nama, q.auto.sumber && q.sumber === k.id ? h('i', { class: 'm' }) : null)))));
+    els.push(field('Tag (default H)', h('div', { class: 'chips' }, h('button', { class: 'pick', 'aria-pressed': q.tag === 'H', onclick: () => qSet('tag', 'H') }, 'H'), h('button', { class: 'pick s', 'aria-pressed': q.tag === 'S', onclick: () => qSet('tag', 'S') }, 'S'))));
+    if (q.tag === 'S') els.push(h('div', { class: 'note' }, 'Tag S hanya catatan; saldo akun bertambah penuh dan tidak dihitung di arus kas.'));
+  }
+  if (q.mode === 'transfer') {
+    const rowAkun = (lab, key, which) => h('button', { class: 'item', style: 'border:1px solid var(--bd);border-radius:10px;padding:0 12px', onclick: () => { q.pick = which; render(); } }, h('span', null, h('div', { class: 's' }, lab), h('div', { class: 't' }, q[key] ? akunNama(q[key]) : 'Pilih akun', mark(key))), h('span', { class: 'mut' }, '›'));
+    els.push(rowAkun('Dari', 'akun', 'asal'), rowAkun('Ke', 'akunTujuan', 'tujuan'));
+    const tg = d.akun.find((a) => a.id === q.akunTujuan);
+    if (tg && tg.tipe === 'kredit') { const tagihan = Math.max(0, -P.saldoAkun(tg, d.transaksi)); els.push(h('div', null, h('button', { class: 'pick', onclick: () => qSet('nominal', String(tagihan)) }, 'Lunasi tagihan ' + tg.nama + ' · ' + rp(tagihan)))); }
+    els.push(field('Biaya admin (opsional)', h('input', { class: 'field', 'data-k': 'admin', inputmode: 'numeric', placeholder: 'Rp 0', value: q.admin ? Number(q.admin).toLocaleString('id-ID') : '', oninput: (e) => { q.admin = e.target.value.replace(/\D/g, '').slice(0, 9); q.manual.admin = true; delete q.auto.admin; render(); } })));
+    els.push(field('Saluran (opsional)', h('div', { class: 'chips' }, [['', 'Tanpa'], ['Flip', 'Flip'], ['BI FAST', 'BI FAST']].map(([k, t]) => h('button', { class: 'pick', 'aria-pressed': q.saluran === k, onclick: () => qSet('saluran', k) }, t)))));
+    els.push(h('div', { class: 'note' }, 'Transfer tidak memotong pagu dan tidak masuk arus kas. Biaya admin dicatat sebagai pengeluaran terpisah.'));
+  } else {
+    els.push(field(q.mode === 'pemasukan' ? 'Masuk ke akun' : 'Akun bayar', h('div', { class: 'chips' }, d.akun.filter((a) => a.aktif !== false && (q.mode === 'pengeluaran' || a.tipe === 'likuid')).map((a) => h('button', { class: 'pick', 'aria-pressed': q.akun === a.id, onclick: () => qSet('akun', a.id) }, a.nama, q.auto.akun && q.akun === a.id ? h('i', { class: 'm' }) : null)))));
+  }
+  els.push(field('Tanggal', h('input', { class: 'field', type: 'date', value: q.tanggal, max: today(), onchange: (e) => qSet('tanggal', e.target.value || today()) })));
+  els.push(h('button', { class: 'btn', style: 'align-self:flex-start;min-height:40px', onclick: () => { q.detail = !q.detail; render(); } }, q.detail ? '− Sembunyikan detail' : '+ Tambah detail'));
+  if (q.detail) {
+    els.push(field('Keterangan', h('input', { class: 'field', 'data-k': 'ket', value: q.keterangan, oninput: (e) => { q.keterangan = e.target.value; q.manual.keterangan = true; delete q.auto.keterangan; } })));
+    els.push(field('Catatan', h('textarea', { class: 'field', 'data-k': 'cat', oninput: (e) => { q.catatan = e.target.value; } }, q.catatan)));
+    const tAk = d.target.filter((x) => !x.deleted && x.status === 'aktif');
+    if (q.mode === 'pengeluaran' && q.kategori === 'kat_investasi' && tAk.length) els.push(field('Tautkan ke target', h('div', { class: 'chips' }, tAk.map((x) => h('button', { class: 'pick', 'aria-pressed': q.targetId === x.id || (!q.targetId && tAk.length === 1), onclick: () => qSet('targetId', x.id) }, x.nama)))));
+  } else if (q.keterangan) els.push(h('div', { class: 'note' }, 'Keterangan: ' + q.keterangan));
+  els.push(h('div', { class: 'np' }, ['1', '2', '3', '4', '5', '6', '7', '8', '9', '000', '0', '⌫'].map((k) => h('button', { type: 'button', 'aria-label': k === '⌫' ? 'Hapus digit' : k, onclick: () => { let n = q.nominal; if (k === '⌫') n = n.slice(0, -1); else n = (n + k).replace(/^0+/, ''); qSet('nominal', n.slice(0, 12)); } }, k))));
+  warn.forEach((w) => els.push(h('div', { class: 'wrn' }, w)));
+  if (q.cobaSimpan && !v.ok) v.galat.forEach((g) => els.push(h('div', { class: 'err' }, g)));
+  els.push(btn(edit ? 'Simpan perubahan' : 'Simpan', 'pri full', qSimpan, { style: 'position:sticky;bottom:0' }));
+  return h('div', { class: 'sheet' }, els);
+}
+
+// ---------- MODAL ----------
+function dlg(...k) { return h('div', { class: 'scrim c', onclick: (e) => { if (e.target.classList.contains('scrim')) tutupModal(); } }, h('div', { class: 'dlg', role: 'dialog' }, ...k)); }
+function vModal() {
+  const m = A.modal, d = A.d; if (!m) return null;
+  if (m.type === 'pilihArah') return vPilihArah(m);
+  if (m.type === 'confirm') return dlg(h('b', null, m.title), h('div', { class: 'note', style: 'font-size:13px' }, m.body), h('div', { class: 'grid2' }, btn('Batal', '', tutupModal), btn(m.label || 'Ya', m.danger ? 'dng' : 'pri', () => { A.modal = null; m.ok(); render(); })));
+  if (m.type === 'setujuiSemua') { const ring = P.ringkasSetujuiSemua(d.antrean.filter((k) => !k.deleted && k.status === 'baru')); return dlg(h('b', null, 'Setujui semua kartu lengkap?'), h('div', { style: 'font-size:13px' }, ring.jumlah + ' kartu · total ' + rp(ring.total) + '. Saldo akan berubah setelah disetujui.'), h('div', { class: 'note' }, 'Kartu tidak lengkap, bertanda duplikat, dan Autodebet tidak ikut.'), h('div', { class: 'grid2' }, btn('Batal', '', tutupModal), btn('Setujui semua', 'pri', () => { const list = P.layakSetujuiSemua(d.antrean.filter((k) => !k.deleted)); const dibuat = []; list.forEach((k) => { const r = P.setujuiKartu(k, ctx()); if (r.ok) { r.baris.forEach((b) => { b.device_id = dev(); }); d.transaksi.push(...r.baris); P.sebagianSetuju(k, r.transaksiId, ctx()); dibuat.push([k, r.transaksiId]); } }); A.modal = null; simpan(); toast(dibuat.length + ' kartu disetujui', () => aksiBaru(() => dibuat.forEach(([k, id]) => { P.tandaiHapus(d.transaksi, id, true, ctx()); k.status = 'baru'; }))); }))); }
+  if (m.type === 'detailTrx') {
+    const t = d.transaksi.find((x) => x.id === m.id); if (!t || t.deleted) { A.modal = null; return null; }
+    const adm = d.transaksi.find((x) => !x.deleted && x.induk_id === t.id);
+    const baris = [['Jenis', t.jenis], ['Nominal', rp(t.nominal)], ['Tanggal', tglPanjang(P.tglWIB(t.tanggal)) + ' ' + t.tanggal.slice(11, 16)], ['Akun', t.jenis === 'transfer' ? akunNama(t.akun_id) + ' → ' + akunNama(t.akun_tujuan_id) : akunNama(t.akun_id)], t.kategori_id ? ['Kategori', katNama(t.kategori_id)] : null, t.tag ? ['Tag', t.tag] : null, t.keterangan ? ['Keterangan', t.keterangan] : null, t.catatan ? ['Catatan', t.catatan] : null, adm ? ['Biaya admin', rp(adm.nominal)] : null, t.saluran ? ['Saluran', t.saluran] : null, ['Asal', t.asal], ['ID', t.id]].filter(Boolean);
+    const bisaEdit = ['pengeluaran', 'pemasukan', 'transfer'].includes(t.jenis) && !t.induk_id;
+    return dlg(h('div', { class: 'row' }, h('b', null, 'Detail transaksi'), btn('Tutup', '', tutupModal, { style: 'min-height:36px' })), baris.map(([k, v2]) => h('div', { class: 'row', style: 'font-size:12px;align-items:flex-start' }, h('span', { class: 'mut' }, k), h('span', { style: 'text-align:right;word-break:break-word' }, v2))),
+      h('div', { class: 'grid2' }, bisaEdit ? btn('Ubah', '', () => { A.modal = null; A.q = qDariTrx(t); render(); }) : null, btn('Hapus', 'dng', () => bukaModal({ type: 'confirm', title: 'Hapus transaksi?', body: t.jenis === 'transfer' ? 'Transfer dan biaya adminnya ikut dihapus. Bisa diurungkan setelah ini.' : 'Saldo akan dihitung ulang. Bisa diurungkan setelah ini.', label: 'Hapus', danger: true, ok: () => { P.tandaiHapus(d.transaksi, t.id, true, ctx()); simpan(); toast('Transaksi dihapus', () => aksiBaru(() => P.tandaiHapus(d.transaksi, t.id, false, ctx()))); } }))));
+  }
+  if (m.type === 'pagu') {
+    const k = d.kategori.find((x) => x.id === m.id), cur = P.paguBerlaku(d.anggaran, m.id, A.ym);
+    return dlg(h('b', null, (k.kelompok === 'investasi' ? 'Target setoran ' : 'Pagu ') + k.nama), h('div', { class: 'note' }, 'Berlaku mulai ' + bulanNama(A.ym) + '. Bulan sebelumnya tidak berubah.'),
+      h('input', { class: 'field', 'data-k': 'pagu', inputmode: 'numeric', placeholder: 'Rp 0', value: m.val !== undefined ? m.val : (cur ? Number(cur.pagu).toLocaleString('id-ID') : ''), oninput: (e) => { m.val = e.target.value.replace(/\D/g, '').slice(0, 11); m.val = m.val ? Number(m.val).toLocaleString('id-ID') : ''; render(); } }),
+      h('div', { class: 'grid2' }, btn('Batal', '', tutupModal), btn('Simpan', 'pri', () => { const n = parseInt(String(m.val !== undefined ? m.val : cur ? cur.pagu : '0').replace(/\D/g, ''), 10); if (!(n >= 0)) return; P.ubahPagu(d.anggaran, m.id, A.ym, n, ctx()); A.modal = null; simpan(); toast('Pagu ' + k.nama + ' disimpan'); })));
+  }
+  if (m.type === 'saldoAwal') {
+    const a = d.akun.find((x) => x.id === m.id), kredit = a.tipe === 'kredit';
+    const cur = a.saldo_diisi ? Math.abs(a.saldo_awal) : '';
+    return dlg(h('b', null, 'Saldo awal · ' + a.nama), h('div', { class: 'note' }, kredit ? 'Isi tagihan saat ini (utang berjalan).' : 'Isi saldo saat ini dari aplikasi bank/e-wallet.'),
+      h('input', { class: 'field', 'data-k': 'sa', inputmode: 'numeric', placeholder: 'Rp 0', value: m.val !== undefined ? m.val : (cur !== '' ? Number(cur).toLocaleString('id-ID') : ''), oninput: (e) => { const n = e.target.value.replace(/\D/g, '').slice(0, 12); m.val = n ? Number(n).toLocaleString('id-ID') : ''; render(); } }),
+      field('Berlaku sejak', h('input', { class: 'field', type: 'date', value: m.tgl || today(), max: today(), onchange: (e) => { m.tgl = e.target.value; } })),
+      h('div', { class: 'note' }, 'Transaksi bertanggal sebelum titik ini tidak ikut menghitung saldo. Hari ini: transaksi sesudah saat disimpan yang dihitung.'),
+      h('div', { class: 'grid2' }, btn('Batal', '', tutupModal), btn('Simpan', 'pri', () => { const n = parseInt(String(m.val !== undefined ? m.val : cur || '0').replace(/\D/g, '') || '0', 10); const tgl = m.tgl || today(); P.aturSaldoAwal(a, n, tgl === today() ? P.isoWIB() : tgl + 'T00:00:00+07:00', ctx()); A.modal = null; simpan(); toast('Saldo awal ' + a.nama + ' disimpan'); })));
+  }
+  if (m.type === 'targetBaru') {
+    m.f = m.f || { nama: '', nominal: '', tenggat: '', awal: '' };
+    const f = m.f, num = (k, lab) => field(lab, h('input', { class: 'field', 'data-k': 'tg' + k, inputmode: 'numeric', placeholder: 'Rp 0', value: f[k] ? Number(f[k]).toLocaleString('id-ID') : '', oninput: (e) => { f[k] = e.target.value.replace(/\D/g, '').slice(0, 12); render(); } }));
+    const ok = f.nama.trim() && parseInt(f.nominal || '0', 10) > 0;
+    return dlg(h('b', null, 'Buat target'), field('Nama', h('input', { class: 'field', 'data-k': 'tgnama', value: f.nama, oninput: (e) => { f.nama = e.target.value; render(); } })), num('nominal', 'Nominal target'), field('Tenggat (opsional)', h('input', { class: 'field', type: 'month', value: f.tenggat, onchange: (e) => { f.tenggat = e.target.value; } })), num('awal', 'Terkumpul awal (opsional)'),
+      h('div', { class: 'note' }, 'Progres dihitung otomatis dari pengeluaran kategori Investasi yang ditautkan ke target ini.'),
+      h('div', { class: 'grid2' }, btn('Batal', '', tutupModal), btn('Simpan', 'pri', () => { const ts = P.isoWIB(); d.target.push({ id: P.buatId('tg'), created_at: ts, updated_at: ts, deleted: false, rev: 1, device_id: dev(), nama: f.nama.trim(), nominal_target: parseInt(f.nominal, 10), tenggat: f.tenggat ? f.tenggat + '-01' : '', kategori_id: 'kat_investasi', terkumpul_awal: parseInt(f.awal || '0', 10), status: 'aktif' }); A.modal = null; simpan(); toast('Target dibuat'); }, { disabled: !ok })));
+  }
+  if (m.type === 'tagihanCC') {
+    const t0 = today(); const ym = t0.slice(0, 7), cetakDefault = t0.slice(8) >= '18' ? ym + '-18' : P.tambahBulan(ym, -1) + '-18';
+    m.f = m.f || { cetak: cetakDefault, tempo: P.tambahBulan(cetakDefault.slice(0, 7), 1) + '-04', nominal: '' };
+    const f = m.f, nominal = parseInt(f.nominal || '0', 10), usul = nominal ? P.nominalAutodebet(nominal, d.transaksi, 'akun_ccbca', f.cetak, f.tempo) : 0;
+    return dlg(h('b', null, 'Tagihan CC BCA'), h('div', { class: 'note' }, 'Dari email pengingat jatuh tempo. Kartu Autodebet muncul di Antrean; tidak ada saldo yang berubah sampai kamu menyetujuinya.'),
+      field('Tanggal cetak', h('input', { class: 'field', type: 'date', value: f.cetak, onchange: (e) => { f.cetak = e.target.value; render(); } })), field('Jatuh tempo', h('input', { class: 'field', type: 'date', value: f.tempo, onchange: (e) => { f.tempo = e.target.value; render(); } })),
+      field('Nominal tagihan', h('input', { class: 'field', 'data-k': 'tagnom', inputmode: 'numeric', placeholder: 'Rp 0', value: f.nominal ? Number(f.nominal).toLocaleString('id-ID') : '', oninput: (e) => { f.nominal = e.target.value.replace(/\D/g, '').slice(0, 12); render(); } })),
+      nominal ? h('div', { class: usul ? 'note' : 'wrn' }, usul ? 'Nominal kartu Autodebet: ' + rp(usul) + ' (tagihan − pembayaran manual setelah tanggal cetak)' : 'Sudah terbayar penuh oleh pembayaran manual; tidak ada kartu.') : null,
+      h('div', { class: 'grid2' }, btn('Batal', '', tutupModal), btn('Simpan', 'pri', () => {
+        const ts = P.isoWIB(), tg = { id: P.buatId('tag'), created_at: ts, updated_at: ts, deleted: false, rev: 1, device_id: dev(), akun_id: 'akun_ccbca', tanggal_cetak: f.cetak, tanggal_jatuh_tempo: f.tempo, nominal_tagihan: nominal, sumber: 'manual', gmail_message_id: '', status: 'terbuka' };
+        if (d.antrean.some((k) => !k.deleted && k.template === 'terjadwal_autodebet' && k.jatuh_tempo === f.tempo && k.status === 'baru')) { toast('Sudah ada kartu Autodebet untuk jatuh tempo ini'); return; }
+        const kartu = P.buatKartuAutodebet(tg, d.transaksi, ctx()); if (kartu) { kartu.device_id = dev(); d.antrean.push(kartu); } else tg.status = 'lunas'; d.tagihan_kredit.push(tg);
+        A.modal = null; A.trxSeg = 'antrean'; A.tab = 'transaksi'; simpan(); toast(kartu ? 'Kartu Autodebet dibuat di Antrean' : 'Tagihan sudah lunas, tidak ada kartu');
+      }, { disabled: !(nominal > 0 && f.cetak && f.tempo && f.tempo > f.cetak) })));
+  }
+  return null;
+}
+
+// ---------- PENGATURAN & AI ----------
+function vPengaturan() {
+  const d = A.d, out = [h('div', { class: 'top' }, h('h1', null, 'Pengaturan'), btn('Tutup', '', () => { A.page = null; render(); }))];
+  out.push(card('', h('b', null, 'Pengingat Sesuaikan saldo'), h('div', { class: 'note' }, 'Satu pengingat untuk semua akun. Akun disebut bila terakhir dicek lebih lama dari interval.'), h('div', { class: 'chips', style: 'margin-top:8px' }, [1, 3, 7, 14, 30].map((n) => h('button', { class: 'pick', 'aria-pressed': d.pengaturan.interval_pengingat_saldo_hari === n, onclick: () => aksiBaru(() => { d.pengaturan.interval_pengingat_saldo_hari = n; }) }, n + ' hari')))));
+  out.push(vSambungan());
+  out.push(card('', h('b', null, 'Cadangan data'), h('div', { class: 'note' }, sambunganAktif() ? 'Data juga ada di Google Sheets. Ekspor JSON tetap berguna sebagai cadangan terpisah. Memulihkan cadangan hanya bisa saat perangkat diputuskan dari Sheets.' : 'Data tersimpan di perangkat ini saja. Ekspor berkala, atau sambungkan ke Google Sheets di atas.'), h('div', { class: 'grid2', style: 'margin-top:8px' }, btn('Ekspor JSON', 'ghost', ekspor), btn('Impor JSON', '', () => { if (sambunganAktif()) { toast('Putuskan perangkat dulu (Sambungan) sebelum memulihkan cadangan.'); return; } document.getElementById('impor').click(); }))));
+  out.push(card('', h('b', null, 'Belum tersambung di versi ini'), h('div', { class: 'note' }, 'Pembacaan email (Antrean otomatis), scan struk, AI & Evaluasi, Chat AI, Saran pagu, dan Financial Health Score (ditunda sampai ≥ 28 hari data).')));
+  out.push(card('warn', h('b', null, 'Hapus data di perangkat ini'), h('div', { class: 'note' }, 'Menghapus semua transaksi, saldo awal, dan pengaturan lokal. Ekspor dulu bila perlu.'), h('div', { style: 'margin-top:8px' }, btn('Hapus semua data lokal', 'dng', () => sambunganAktif() ? toast('Perangkat masih tersambung ke Sheets. Pakai "Putuskan perangkat ini" di Sambungan.') : bukaModal({ type: 'confirm', title: 'Hapus semua data lokal?', body: 'Tidak bisa diurungkan. Pastikan sudah ekspor cadangan.', label: 'Hapus semua', danger: true, ok: () => { const dv = A.d.device_id; A.d = P.dataAwal(Date.now()); A.d.device_id = dv; A.page = null; simpan(); toast('Data lokal dihapus'); } })))));
+  return out;
+}
+// ---------- SINKRON GOOGLE SHEETS (UI) ----------
+const GALAT_SYNC = {
+  url_salah: 'URL harus berbentuk https://script.google.com/macros/s/…/exec (hasil Deploy › Web App).',
+  token_salah: 'Token tidak dikenal. Salin utuh: "pfms_" diikuti 64 karakter.',
+  tidak_sah: 'Token tidak berlaku. Cek APP_TOKEN di Script Properties, atau pastikan Web App dideploy untuk akses "Siapa saja".',
+  jaringan: 'Tidak bisa menghubungi server. Perubahan tetap tersimpan di perangkat dan dikirim nanti.',
+  bukan_json: 'Jawaban bukan dari Web App. Pastikan Deploy › Web App: akses "Siapa saja" dan URL berakhiran /exec.',
+  sheet_kurang: 'Sheet belum lengkap. Jalankan setupSinkron() di Apps Script lalu coba lagi.',
+  sibuk: 'Server sedang dipakai, dicoba lagi sebentar.',
+  galat_server: 'Server Apps Script mengalami galat. Lihat menu Eksekusi di Apps Script.',
+  belum_tersedia: 'Server belum mendukung aksi ini. Perbarui kode Apps Script.',
+  penyimpanan: 'Peramban ini tidak menyediakan penyimpanan IndexedDB, jadi token tidak bisa disimpan aman. Pakai peramban lain.',
+};
+const galatSync = (k) => GALAT_SYNC[k] || (/^http_/.test(k || '') ? 'Server menjawab ' + k.slice(5) + '. Periksa URL dan deploy Web App.' : 'Gagal: ' + k);
+const sambunganAktif = () => !!(Sinkron && Sinkron.aktif());
+
+function vSambungan() {
+  const st = Sinkron ? Sinkron.status() : { tersambung: false };
+  if (!Sinkron) return card('', h('b', null, 'Sambungan Google Sheets'), h('div', { class: 'note' }, 'Modul sinkron tidak termuat. Muat ulang halaman.'));
+  if (!st.tersambung) {
+    const f = A.sbF = A.sbF || { url: '', token: '', sibuk: false, pesan: '' };
+    return card('', h('b', null, 'Sambungan Google Sheets'),
+      h('div', { class: 'note' }, 'Data tersimpan di perangkat ini saja sampai disambungkan. URL ada di Apps Script › Deploy › Kelola deployment. Token ada di Project Settings › Script Properties › APP_TOKEN.'),
+      field('URL Web App', h('input', { class: 'field', 'data-k': 'sburl', placeholder: 'https://script.google.com/macros/s/…/exec', autocomplete: 'off', autocapitalize: 'off', spellcheck: 'false', value: f.url, oninput: (e) => { f.url = e.target.value; } })),
+      field('Token aplikasi', h('input', { class: 'field', 'data-k': 'sbtok', type: 'password', placeholder: 'pfms_…', autocomplete: 'off', value: f.token, oninput: (e) => { f.token = e.target.value; } })),
+      f.pesan ? h('div', { class: 'err' }, f.pesan) : null,
+      h('div', { class: 'note' }, 'Token disimpan hanya di perangkat ini dan dikirim hanya ke URL di atas. Jangan dibagikan.'),
+      btn(f.sibuk ? 'Menghubungkan…' : 'Hubungkan', 'pri full', () => hubungkanUI(), { disabled: f.sibuk }));
+  }
+  const hasil = A.ujiHasil, ditolak = Sinkron.aksiDitolak();
+  const cls = st.galat ? 'co' : st.menunggu ? 'am' : 'em';
+  return card('', h('div', { class: 'row' }, h('b', null, 'Sambungan Google Sheets'), chip(st.sedangJalan ? 'Menyinkron…' : st.teks, cls)),
+    st.galat ? h('div', { class: 'err' }, galatSync(st.galatKode)) : null,
+    ditolak.length ? h('div', { class: 'wrn' }, ditolak.length + ' perubahan ditolak server' + (ditolak[0].pesan ? ': ' + ditolak[0].pesan : '') + '.', ' ', h('button', { class: 'pick', onclick: () => { const n = Sinkron.buangDitolak(); toast(n + ' perubahan dibuang'); } }, 'Buang yang ditolak')) : null,
+    h('div', { class: 'note' }, st.menunggu ? st.menunggu + ' perubahan menunggu dikirim.' : 'Semua perubahan sudah di Sheets.', ' URL …' + st.url.slice(-14)),
+    h('div', { class: 'grid2', style: 'margin-top:8px' },
+      btn('Sinkron sekarang', 'pri', async () => { toast('Menyinkron…'); const r = await Sinkron.sinkronSekarang(); toast(r.ok ? 'Tersinkron' : galatSync(r.galat)); }),
+      btn('Uji sambungan', 'ghost', async () => { A.ujiHasil = { menunggu: true }; render(); A.ujiHasil = await Sinkron.uji(); render(); })),
+    hasil ? card('', hasil.menunggu ? h('div', { class: 'note' }, 'Menguji…') : hasil.ok ? [
+      h('div', { class: 'note' }, 'Server menjawab dan token berlaku.'),
+      h('div', { class: hasil.sheets === false ? 'wrn' : 'note' }, hasil.sheets === false ? 'Sheet hilang: ' + (hasil.sheet_hilang || []).join(', ') + '. Jalankan setupSinkron() lagi.' : 'Semua sheet lengkap.'),
+      h('div', { class: hasil.ditolak_7_hari ? 'wrn' : 'note' }, (hasil.ditolak_7_hari || 0) + ' percobaan ditolak dalam 7 hari terakhir.' + (hasil.ditolak_7_hari ? ' Bila bukan kamu, jalankan rotasiToken() di Apps Script.' : ''))
+    ] : h('div', { class: 'err' }, galatSync(hasil.galat))) : null,
+    h('div', { style: 'margin-top:8px' }, btn('Putuskan perangkat ini', 'dng', () => bukaModal({ type: 'confirm', title: 'Putuskan perangkat ini?', body: 'Token dan data di perangkat ini dihapus. Data di Google Sheets tidak terhapus. Perubahan yang belum terkirim ikut hilang.' + (st.menunggu ? ' Saat ini ada ' + st.menunggu + ' perubahan belum terkirim.' : ''), label: 'Putuskan', danger: true, ok: async () => { await putuskanUI(); } }))));
+}
+async function hubungkanUI() {
+  const f = A.sbF = A.sbF || { url: '', token: '', sibuk: false, pesan: '' };
+  if (!Store.db) { f.pesan = galatSync('penyimpanan'); render(); return; }
+  f.sibuk = true; f.pesan = ''; render();
+  const r = await Sinkron.hubungkan(f.url, f.token);
+  f.sibuk = false;
+  if (!r.ok) { f.pesan = r.galat === 'sheet_kurang' ? 'Sheet belum lengkap' + ((r.hilang || []).length ? ': ' + r.hilang.join(', ') : '') + '. Jalankan setupSinkron() di Apps Script.' : galatSync(r.galat); render(); return; }
+  if (r.perluPilih) { A.modal = { type: 'pilihArah', ringkas: r.ringkas }; render(); return; }
+  f.token = ''; f.url = ''; A.sbF = null; toast('Tersambung ke Google Sheets'); render();
+}
+async function putuskanUI() {
+  await Sinkron.putuskan(true);
+  A.ujiHasil = null; A.sbF = null; A.page = null; A.tab = 'dashboard'; toast('Perangkat diputuskan, data lokal dihapus'); render();
+}
+function vPilihArah(m) {
+  const s = m.ringkas.server, l = m.ringkas.lokal;
+  const baris = (t, x) => h('div', { class: 'note' }, t + ': ' + x.transaksi + ' transaksi, ' + x.antrean + ' kartu Antrean, ' + x.target + ' target, ' + x.akunTerisi + ' akun dengan saldo awal/pengecekan.');
+  const pilih = async (arah) => { A.modal = null; const f = A.sbF; if (f) f.sibuk = true; render(); const r = await Sinkron.lanjutkanPilihan(arah); if (f) { f.sibuk = false; } if (!r.ok) { if (f) f.pesan = galatSync(r.galat); render(); return; } A.sbF = null; toast('Tersambung ke Google Sheets'); render(); };
+  return dlg(h('b', null, 'Dua sisi sudah berisi data'),
+    baris('Google Sheets', s), baris('Perangkat ini', l),
+    h('div', { class: 'note', style: 'font-size:12px' }, 'Pakai data Sheets: data di perangkat ini diganti isi Sheets. Pakai data perangkat ini: yang sama ditimpa oleh data perangkat ini, data lain di Sheets tetap dan ikut masuk ke sini. Tidak ada yang dihapus dari Sheets.'),
+    h('div', { class: 'col' }, btn('Pakai data Sheets', 'pri', () => pilih('sheets')), btn('Pakai data perangkat ini', 'ghost', () => pilih('perangkat')), btn('Batal', '', () => { Sinkron.batalkanHubung(); A.modal = null; if (A.sbF) A.sbF.sibuk = false; render(); })));
+}
+function bannerSinkron() {
+  if (!Sinkron || !Sinkron.aktif()) return [];
+  const st = Sinkron.status(), out = [];
+  out.push(h('div', { class: 'row' }, h('span', { class: 'note' }, 'Google Sheets'), chip(st.sedangJalan ? 'Menyinkron…' : st.teks, st.galat ? 'co' : st.menunggu ? 'am' : 'em')));
+  if (st.galat) out.push(card('warn', h('div', { class: 'err' }, galatSync(st.galatKode)), h('div', { style: 'margin-top:6px' }, btn('Coba lagi', 'ghost', () => Sinkron.sinkronSekarang()))));
+  if (st.konflik) out.push(card('am', h('div', { class: 'row' }, h('div', null, h('b', null, st.konflik + ' perubahan ditimpa'), h('div', { class: 'note' }, 'Versi yang kalah tersimpan dan bisa dipulihkan.')), btn('Lihat', 'ghost', () => { A.page = 'konflik'; render(); }))));
+  return out;
+}
+const LABEL_KONFLIK = { kolom: 'Satu kolom diubah di dua perangkat', hapus: 'Dihapus di satu perangkat, diedit di perangkat lain', grup: 'Transfer atau struk diubah di dua perangkat', sudah_diproses: 'Kartu sudah disetujui di perangkat lain' };
+function ringkasBaris(sheet, id) {
+  const r = Sinkron.lokalBaris(sheet, id); if (!r) return sheet + ' · ' + id;
+  if (sheet === 'Transaksi') return 'Transaksi · ' + (r.keterangan || r.jenis) + ' · ' + rp(Number(r.nominal) || 0);
+  if (sheet === 'Antrean') return 'Kartu Antrean · ' + (r.keterangan || r.template) + ' · ' + rp(Number(r.nominal) || 0);
+  return sheet + ' · ' + (r.nama || r.kunci || id);
+}
+function kartuKonflik(k) {
+  let kalah = '';
+  try {
+    const v = JSON.parse(k.versi_kalah || 'null');
+    if (k.jenis === 'kolom' && v && typeof v === 'object') kalah = Object.keys(v).map((c) => c + ': ' + (v[c] === '' ? '(kosong)' : v[c])).join(' · ');
+    else if (k.jenis === 'hapus') kalah = 'Baris ini dihapus; Pulihkan menampilkannya lagi.';
+    else if (k.jenis === 'grup' && Array.isArray(v)) kalah = v.length + ' baris: ' + v.map((r) => (r.keterangan || r.jenis || r.id) + ' ' + (r.nominal ? rp(Number(r.nominal)) : '')).join(' · ');
+    else if (k.jenis === 'sudah_diproses') kalah = 'Tidak ada yang perlu dipulihkan: kartu ini sudah menjadi transaksi di perangkat lain.';
+  } catch (e) { kalah = ''; }
+  const bisaPulih = k.jenis !== 'sudah_diproses';
+  return card('', h('div', { class: 'row' }, h('b', null, LABEL_KONFLIK[k.jenis] || 'Konflik'), chip(k.sheet)),
+    h('div', { class: 'note' }, k.baris_id ? ringkasBaris(k.sheet, k.baris_id) : (k.grup ? 'Kelompok ' + k.grup : '')),
+    k.pesan ? h('div', { class: 'note' }, k.pesan) : null,
+    kalah ? h('div', { style: 'margin-top:6px;font-size:12px' }, h('span', { class: 'mut' }, 'Versi yang kalah: '), kalah) : null,
+    h('div', { class: 'grid2', style: 'margin-top:8px' }, bisaPulih ? btn('Pulihkan', 'ghost', () => { try { Sinkron.pulihkanKonflik(k.id); toast('Versi dipulihkan'); } catch (e) { toast('Tidak bisa dipulihkan: ' + e.message); } }) : null, btn('Tutup', '', () => { Sinkron.tutupKonflik(k.id); toast('Konflik ditutup'); })));
+}
+function vKonflik() {
+  const daftar = Sinkron ? Sinkron.konflik() : [];
+  const out = [h('div', { class: 'top' }, h('h1', null, 'Konflik'), btn('Tutup', '', () => { A.page = null; render(); }))];
+  out.push(h('div', { class: 'note' }, 'Kalau dua perangkat mengubah hal yang sama, yang terbaru dipakai. Versi yang kalah disimpan di sini sampai kamu pulihkan atau tutup.'));
+  if (!daftar.length) out.push(card('', h('b', null, 'Tidak ada konflik'), h('div', { class: 'note' }, 'Semua perubahan sudah selaras.')));
+  daftar.forEach((k) => out.push(kartuKonflik(k)));
+  return out;
+}
+
+function ekspor() {
+  const blob = new Blob([JSON.stringify(A.d, null, 2)], { type: 'application/json' }), a = document.createElement('a');
+  a.href = URL.createObjectURL(blob); a.download = 'pfms-cadangan-' + today() + '.json'; document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+  toast('Cadangan diunduh');
+}
+function impor(file) {
+  const fr = new FileReader();
+  fr.onload = () => { try { const j = JSON.parse(fr.result); if (!j || j.versi !== 1 || !Array.isArray(j.akun) || !Array.isArray(j.transaksi) || !Array.isArray(j.kategori)) throw new Error('format'); bukaModal({ type: 'confirm', title: 'Ganti data dengan cadangan ini?', body: j.transaksi.length + ' transaksi, ' + j.akun.length + ' akun. Data di perangkat ini akan ditimpa.', label: 'Ganti', ok: () => { j.device_id = j.device_id || A.d.device_id; A.d = j; simpan(); toast('Cadangan dipulihkan'); } }); } catch (e) { toast('File bukan cadangan PFMS yang valid'); } };
+  fr.readAsText(file);
+}
+function vAI() { return [h('div', { class: 'top' }, h('h1', null, 'AI & Evaluasi')), card('ai', h('b', null, 'Belum dibangun'), h('div', { class: 'note', style: 'color:#B7A9DD' }, 'Evaluasi, Chat AI, dan Saran pagu masuk Tahap 3 butir 5. AI hanya menjelaskan dan tidak pernah mengubah transaksi atau saldo.'))]; }
+
+// ---------- kerangka ----------
+const TABS = [['dashboard', 'Dashboard'], ['transaksi', 'Transaksi'], ['dompet', 'Dompet'], ['ai', 'AI & Evaluasi']];
+function vApp() {
+  let isi;
+  if (A.page === 'pengaturan') isi = vPengaturan(); else if (A.page === 'konflik') isi = vKonflik(); else isi = A.tab === 'dashboard' ? vDashboard() : A.tab === 'transaksi' ? vTransaksi() : A.tab === 'dompet' ? vDompet() : vAI();
+  const go = (t) => { A.tab = t; A.page = null; A.akunId = null; render(); window.scrollTo(0, 0); };
+  const nav = h('nav', { class: 'nav', 'aria-label': 'Navigasi utama' }, [0, 1].map((i) => h('button', { 'aria-current': A.tab === TABS[i][0] && !A.page ? 'page' : null, onclick: () => go(TABS[i][0]) }, TABS[i][1])), h('button', { class: 'plus', 'aria-label': 'Quick Input', onclick: () => openQuick('pengeluaran') }, '+'), [2, 3].map((i) => h('button', { 'aria-current': A.tab === TABS[i][0] && !A.page ? 'page' : null, onclick: () => go(TABS[i][0]) }, TABS[i][1])));
+  const side = h('aside', { class: 'side' }, h('h2', null, 'PFMS'), h('button', { class: 'btn pri', onclick: () => openQuick('pengeluaran') }, '+ Quick Input'), TABS.map(([k, t]) => h('button', { 'aria-current': A.tab === k && !A.page ? 'page' : null, onclick: () => go(k) }, t)), h('button', { onclick: () => { A.page = 'pengaturan'; render(); } }, 'Pengaturan'));
+  const kids = [side, h('main', { class: 'main' }, isi), nav];
+  if (A.q) kids.push(h('div', { class: 'scrim', onclick: (e) => { if (e.target.classList.contains('scrim')) { A.q = null; render(); } } }, vQuick()));
+  const mod = vModal(); if (mod) kids.push(mod);
+  if (A.toast) kids.push(h('div', { class: 'toast', role: 'status' }, A.toast.msg, A.toast.undo ? h('button', { class: 'btn', style: 'min-height:36px;color:var(--em);border:0;background:transparent', onclick: () => { const u = A.toast.undo; A.toast = null; u(); } }, 'Urungkan') : null));
+  return h('div', { class: 'app' }, kids);
+}
+function render() {
+  const act = document.activeElement, key = act && act.dataset ? act.dataset.k : null, pos = act && act.selectionStart;
+  const sc = window.scrollY;
+  $root.replaceChildren(vApp());
+  if (key) { const el = $root.querySelector('[data-k="' + key + '"]'); if (el) { el.focus(); try { if (pos != null) el.setSelectionRange(pos, pos); } catch (e) { /* tipe tanpa seleksi */ } } }
+  window.scrollTo(0, sc);
+}
+function pasangSinkron() {
+  const M = window.PFMS_SINKRON;
+  if (!M || !window.SYNC) return;
+  Sinkron = M.buat({
+    P, SYNC: window.SYNC, ambilData: () => A.d, gantiData: (d) => { A.d = d; },
+    kirim: M.kirimHttp, simpan: simpanPenuh, tampil: () => render(),
+    peringatkan: (ids) => toast('Transaksi dari perangkat lain bertanggal sebelum penyesuaian saldo di ' + ids.map(akunNama).join(', ') + '. Pertimbangkan Sesuaikan ulang.'),
+  });
+  window.__Sinkron = Sinkron;
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') Sinkron.sinkronSekarang(); });
+  window.addEventListener('online', () => Sinkron.sinkronSekarang());
+  setInterval(() => { if (document.visibilityState === 'visible') Sinkron.sinkronSekarang(); }, 5 * 60 * 1000);
+  // tarik layar ke bawah dari paling atas = sinkron
+  let y0 = null;
+  document.addEventListener('touchstart', (e) => { y0 = window.scrollY <= 0 && e.touches.length === 1 ? e.touches[0].clientY : null; }, { passive: true });
+  document.addEventListener('touchend', (e) => { if (y0 !== null && e.changedTouches[0].clientY - y0 > 110 && Sinkron.aktif()) { toast('Menyinkron…'); Sinkron.sinkronSekarang(); } y0 = null; }, { passive: true });
+}
+async function init() {
+  let s = await Store.load();
+  if (!s || s.versi !== 1 || !Array.isArray(s.akun)) { s = P.dataAwal(Date.now()); s.device_id = P.buatId('dev'); Store.save(s); }
+  s.target = s.target || []; s.tagihan_kredit = s.tagihan_kredit || []; s.antrean = s.antrean || [];
+  A.d = s; window.__A = A;
+  pasangSinkron();
+  document.getElementById('impor').addEventListener('change', (e) => { if (e.target.files[0]) impor(e.target.files[0]); e.target.value = ''; });
+  render();
+  if (Sinkron) { const sm = await Store.ambil('sambungan'), sy = await Store.ambil('sync'); if (Sinkron.pulihkan({ sambungan: sm, store: sy })) { Sinkron.setelahUbah(); Sinkron.sinkronSekarang(); render(); } }
+  if ('serviceWorker' in navigator && /^https?:$/.test(location.protocol) && !window.__NOSW) navigator.serviceWorker.register('sw.js').catch(() => {});
+}
+init();
+})();
