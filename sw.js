@@ -1,4 +1,4 @@
-const V = 'pfms-v7';
+const V = 'pfms-v8';
 const BERKAS = ['./', 'index.html', 'style.css', 'core.js', 'pfms-sync.js', 'sinkron.js', 'struk.js', 'app.js', 'manifest.json', 'icon-192.png', 'icon-512.png'];
 self.addEventListener('install', (e) => e.waitUntil(caches.open(V).then((c) => c.addAll(BERKAS)).then(() => self.skipWaiting())));
 self.addEventListener('activate', (e) => e.waitUntil(caches.keys().then((ks) => Promise.all(ks.filter((k) => k !== V).map((k) => caches.delete(k)))).then(() => self.clients.claim())));
