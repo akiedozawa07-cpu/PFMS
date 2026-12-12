@@ -181,7 +181,7 @@ function rowLink(lead, title, sub, on) {
 function trxRow(t, samar) {
   const trfAdmin = P.hidup(A.d.transaksi).find((x) => x.induk_id === t.id);
   let judul, sub, amt, cls = '';
-  if (t.jenis === 'transfer') { judul = 'Transfer · ' + akunNama(t.akun_id) + ' → ' + akunNama(t.akun_tujuan_id); sub = 'Tidak memotong pagu · ' + tglPendek(t.tanggal) + (trfAdmin ? ' · admin ' + rp(trfAdmin.nominal) : ''); amt = rp(t.nominal); }
+  if (t.jenis === 'transfer') { const rute = 'Transfer ' + akunNama(t.akun_id) + ' → ' + akunNama(t.akun_tujuan_id); judul = t.keterangan || rute; sub = (t.keterangan ? rute : 'Tidak memotong pagu') + ' · ' + tglPendek(t.tanggal) + (trfAdmin ? ' · admin ' + rp(trfAdmin.nominal) : ''); amt = rp(t.nominal); }
   else if (t.jenis === 'penyesuaian') { judul = 'Penyesuaian saldo · ' + akunNama(t.akun_id); sub = 'Bukan pengeluaran · ' + tglPendek(t.tanggal); amt = (t.nominal > 0 ? '+ ' : '− ') + rp(Math.abs(t.nominal)).replace('Rp', 'Rp'); cls = t.nominal > 0 ? 'pos' : 'neg'; }
   else if (t.jenis === 'pemasukan') { judul = (t.keterangan || katNama(t.kategori_id) || 'Pemasukan') ; sub = katNama(t.kategori_id) + ' · ' + akunNama(t.akun_id) + ' · ' + tglPendek(t.tanggal); amt = '+ ' + rp(t.nominal); cls = 'pos'; }
   else if (t.jenis === 'refund') { judul = 'Refund · ' + (t.keterangan || katNama(t.kategori_id)); sub = akunNama(t.akun_id) + ' · ' + tglPendek(t.tanggal); amt = '+ ' + rp(t.nominal); cls = 'pos'; }
@@ -507,7 +507,7 @@ function vQuick() {
     q.catParser.forEach((c) => els.push(h('div', { class: 'wrn' }, c)));
   }
   const fmt = nominal ? nominal.toLocaleString('id-ID') : '0';
-  els.push(h('div', null, h('div', { class: 'row' }, h('span', { class: 'lab' }, 'Nominal'), q.auto.nominal ? chip('dari ketik cepat', 'dash') : null), h('div', { class: 'nom' }, 'Rp ' + fmt), h('input', { class: 'nomin field', 'data-k': 'nomin', inputmode: 'numeric', placeholder: 'Rp 0', value: nominal ? fmt : '', style: 'height:56px', oninput: (e) => qSet('nominal', e.target.value.replace(/\D/g, '').replace(/^0+/, '').slice(0, 12)) })));
+  els.push(h('div', { class: 'nom-wrap' }, h('div', { class: 'row' }, h('span', { class: 'lab' }, 'Nominal'), q.auto.nominal ? chip('dari ketik cepat', 'dash') : null), h('div', { class: 'nom' }, 'Rp ' + fmt), h('input', { class: 'nomin field', 'data-k': 'nomin', inputmode: 'numeric', placeholder: 'Rp 0', value: nominal ? fmt : '', style: 'height:56px', oninput: (e) => qSet('nominal', e.target.value.replace(/\D/g, '').replace(/^0+/, '').slice(0, 12)) })));
   if (q.mode === 'pengeluaran') els.push(field('Kategori', h('div', { class: 'chips' }, d.kategori.filter((k) => !k.deleted && k.jenis === 'pengeluaran' && !k.sistem && (k.aktif !== false || k.id === q.kategori)).map((k) => h('button', { class: 'pick', 'aria-pressed': q.kategori === k.id, onclick: () => qSet('kategori', k.id) }, k.nama, q.auto.kategori && q.kategori === k.id ? h('i', { class: 'm' }) : null)))));
   if (q.mode === 'pemasukan') {
     els.push(field('Sumber', h('div', { class: 'chips' }, d.kategori.filter((k) => !k.deleted && k.jenis === 'pemasukan' && (k.aktif !== false || k.id === q.sumber)).map((k) => h('button', { class: 'pick', 'aria-pressed': q.sumber === k.id, onclick: () => qSet('sumber', k.id) }, k.nama, q.auto.sumber && q.sumber === k.id ? h('i', { class: 'm' }) : null)))));
@@ -844,7 +844,9 @@ function vApp() {
 function render() {
   const act = document.activeElement, key = act && act.dataset ? act.dataset.k : null, pos = act && act.selectionStart;
   const sc = window.scrollY;
+  const scrollDalam = Array.from($root.querySelectorAll('.sheet, .dlg')).map((e) => e.scrollTop); // sheet/dialog dibangun ulang tiap render; tanpa ini scroll-nya kembali ke atas
   $root.replaceChildren(vApp());
+  $root.querySelectorAll('.sheet, .dlg').forEach((e, i) => { if (scrollDalam[i]) e.scrollTop = scrollDalam[i]; });
   if (key) { const el = $root.querySelector('[data-k="' + key + '"]'); if (el) { el.focus(); try { if (pos != null) el.setSelectionRange(pos, pos); } catch (e) { /* tipe tanpa seleksi */ } } }
   window.scrollTo(0, sc);
   document.body.classList.toggle('keyboard-open', teksFokus(document.activeElement));
@@ -854,7 +856,7 @@ function pasangSinkron() {
   if (!M || !window.SYNC) return;
   Sinkron = M.buat({
     P, SYNC: window.SYNC, ambilData: () => A.d, gantiData: (d) => { A.d = d; },
-    kirim: M.kirimHttp, simpan: simpanPenuh, tampil: () => render(),
+    kirim: M.kirimHttp, simpan: simpanPenuh, tampil: () => { if (teksFokus(document.activeElement)) A.tundaRender = true; else render(); }, // jangan bangun ulang kolom yang sedang diketik (spasi akhir hilang, keyboard HP terputus)
     migrasi: (d) => P.lengkapiDataAwal(d, Date.now()), // akun Piutang & kategori Saweran: ditambah SETELAH tarik agar tidak dobel/menimpa
     peringatkan: (ids) => toast('Transaksi dari perangkat lain bertanggal sebelum penyesuaian saldo di ' + ids.map(akunNama).join(', ') + '. Pertimbangkan Sesuaikan ulang.'),
   });
@@ -883,7 +885,7 @@ async function init() {
   pasangSinkron();
   pasangStruk();
   document.addEventListener('focusin', (e) => { if (teksFokus(e.target)) document.body.classList.add('keyboard-open'); });
-  document.addEventListener('focusout', () => { setTimeout(() => document.body.classList.toggle('keyboard-open', teksFokus(document.activeElement)), 60); });
+  document.addEventListener('focusout', () => { setTimeout(() => { document.body.classList.toggle('keyboard-open', teksFokus(document.activeElement)); if (A.tundaRender && !teksFokus(document.activeElement)) { A.tundaRender = false; render(); } }, 60); });
   document.getElementById('impor').addEventListener('change', (e) => { if (e.target.files[0]) impor(e.target.files[0]); e.target.value = ''; });
   render();
   if (Sinkron) { const sm = await Store.ambil('sambungan'), sy = await Store.ambil('sync'); if (Sinkron.pulihkan({ sambungan: sm, store: sy })) { Sinkron.setelahUbah(); Sinkron.sinkronSekarang(); render(); } }

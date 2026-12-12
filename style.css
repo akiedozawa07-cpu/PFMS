@@ -522,6 +522,9 @@ input[type="checkbox"] { accent-color: var(--pfms-violet); }
 .q-expense .nom, .q-expense .nomin { color: var(--pfms-expense); }
 .q-income .nom, .q-income .nomin { color: var(--pfms-positive); }
 .q-transfer .nom, .q-transfer .nomin { color: var(--pfms-blue); }
+/* Nominal selalu terlihat saat form di-scroll ke numpad (HP). */
+.sheet > .nom-wrap { position: sticky; top: -16px; z-index: 3; margin: 0 -18px; padding: 8px 18px 6px; background: var(--pfms-surface); border-bottom: 1px solid var(--pfms-border-subtle); }
+.sheet > .nom-wrap .nom { min-height: 40px; }
 .np { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
 .np button { min-height: 50px; border-radius: var(--radius-control); background: var(--pfms-surface-raised); border: 1px solid var(--pfms-border-subtle); color: var(--pfms-text); font-weight: 600; font-size: 20px; }
 .nomin { display: none; }
