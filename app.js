@@ -449,7 +449,8 @@ function vAnggaran() {
     }
   });
   out.push(h('div', { class: 'cards-grid' }, grid));
-  out.push(h('div', { class: 'note' }, 'Pagu awal adalah asumsi. Saran pagu dari AI belum tersedia di versi ini (aktif setelah ≥ 28 hari data).'));
+  if (window.PFMS_AI && ym === skrg) out.push(window.PFMS_AI.kartuSaranPagu());
+  out.push(h('div', { class: 'note' }, 'Pagu awal adalah asumsi sampai diganti manual atau lewat Saran pagu (aktif setelah ≥ 28 hari data).'));
   return out;
 }
 function vTarget() {
@@ -705,7 +706,7 @@ function vPengaturan() {
   out.push(card('', h('b', null, 'Aturan parser email'), h('div', { class: 'note' }, 'Email transaksi dibaca lewat Apps Script (Gmail hanya-baca) dan hasilnya masuk ke Antrean. Daftar pengirim dan aturan parser ada di kode Apps Script (email.gs, pfms-email.js); belum bisa diubah dari aplikasi. Status pembacaan terlihat di hasil uji sambungan.')));
   out.push(h('div', { class: 'hd' }, 'Data'));
   out.push(card('', h('b', null, 'Cadangan data'), h('div', { class: 'note' }, sambunganAktif() ? 'Data juga ada di Google Sheets. Ekspor JSON tetap berguna sebagai cadangan terpisah. Memulihkan cadangan hanya bisa saat perangkat diputuskan dari Sheets.' : 'Data tersimpan di perangkat ini saja. Ekspor berkala, atau sambungkan ke Google Sheets di atas.'), h('div', { class: 'grid2', style: 'margin-top:8px' }, btn('Ekspor JSON', 'ghost', ekspor), btn('Impor JSON', '', () => { if (sambunganAktif()) { toast('Putuskan perangkat dulu (Sambungan) sebelum memulihkan cadangan.'); return; } document.getElementById('impor').click(); }))));
-  out.push(card('', h('b', null, 'Belum tersambung di versi ini'), h('div', { class: 'note' }, (window.PFMS_STRUK ? '' : 'Scan struk, ') + 'Chat AI, Saran pagu, evaluasi oleh Gemini, dan Financial Health Score (ditunda sampai ≥ 28 hari data).')));
+  out.push(card('', h('b', null, 'Belum tersambung di versi ini'), h('div', { class: 'note' }, (window.PFMS_STRUK ? '' : 'Scan struk, ') + (window.PFMS_AI ? '' : 'Chat AI, Saran pagu, Insight AI, ') + 'Financial Health Score (ditunda sampai ≥ 28 hari data).')));
   out.push(card('warn', h('b', null, 'Hapus data di perangkat ini'), h('div', { class: 'note' }, 'Menghapus semua transaksi, saldo awal, dan pengaturan lokal. Ekspor dulu bila perlu.'), h('div', { class: 'danger-zone', style: 'margin-top:8px' }, btn('Hapus semua data lokal', 'dng', () => sambunganAktif() ? toast('Perangkat masih tersambung ke Sheets. Pakai "Putuskan perangkat ini" di Sambungan.') : bukaModal({ type: 'confirm', title: 'Hapus semua data lokal?', body: 'Tidak bisa diurungkan. Pastikan sudah ekspor cadangan.', label: 'Hapus semua', danger: true, ok: () => { const dv = A.d.device_id; A.d = P.dataAwal(Date.now()); A.d.device_id = dv; A.page = null; simpan(); toast('Data lokal dihapus'); } })))));
   return out;
 }
@@ -872,7 +873,8 @@ function vAI() {
         h('div', { class: 't' }, judul), h('div', { class: 'note' }, rinci),
         aksi ? h('div', { style: 'margin-top:6px' }, btn(aksi[0], 'ghost', aksi[1], { style: 'min-height:40px' })) : null))),
       h('div', { class: 'note', style: 'margin-top:8px' }, 'Dihitung dengan aturan dari transaksi, pagu, dan saldo yang tercatat. AI tidak mengubah transaksi atau saldo.')),
-    card('', h('b', null, 'Belum tersedia'), h('div', { class: 'note' }, 'Chat AI, Saran pagu, dan evaluasi mingguan/bulanan yang dijelaskan Gemini masuk Tahap 3 butir 5.')),
+    window.PFMS_AI ? window.PFMS_AI.kartuInsight() : null,
+    window.PFMS_AI ? window.PFMS_AI.kartuChat() : null,
   ];
 }
 // ---------- kerangka ----------
@@ -928,6 +930,14 @@ function pasangStruk() {
     panggil: async (aksi, isi) => { const sm = Sinkron && Sinkron.aktif() ? Sinkron.untukDisimpan() : null; if (!sm || !sm.sambungan) return { ok: false, galat: 'belum_tersambung' }; return window.PFMS_SINKRON.kirimHttp(sm.sambungan.url, sm.sambungan.token, aksi, isi); },
     isiManual: () => openQuick('pengeluaran') });
 }
+// AI & Evaluasi (ai.js): Insight, Chat, penjelasan Saran pagu. Server dipanggil lewat URL + token sambungan yang sama dengan scan struk.
+function pasangAI() {
+  const M = window.PFMS_AI; if (!M) return;
+  M.pasang({ A, P, h, btn, card, chip, seg, rp, today, bulanNama, render, toast, aksiBaru, ctx, katNama, bukaModal,
+    pergi: (tab, sg) => { A.page = null; A.tab = tab; if (tab === 'dompet' && sg) A.dompetSeg = sg; if (tab === 'transaksi' && sg) A.trxSeg = sg; render(); window.scrollTo(0, 0); },
+    terhubung: () => sambunganAktif(),
+    panggil: async (aksi, isi) => { const sm = Sinkron && Sinkron.aktif() ? Sinkron.untukDisimpan() : null; if (!sm || !sm.sambungan) return { ok: false, galat: 'belum_tersambung' }; return window.PFMS_SINKRON.kirimHttp(sm.sambungan.url, sm.sambungan.token, aksi, isi); } });
+}
 async function init() {
   let s = await Store.load();
   if (!s || s.versi !== 1 || !Array.isArray(s.akun)) { s = P.dataAwal(Date.now()); s.device_id = P.buatId('dev'); Store.save(s); }
@@ -935,6 +945,7 @@ async function init() {
   A.d = s; window.__A = A;
   pasangSinkron();
   pasangStruk();
+  pasangAI();
   document.addEventListener('focusin', (e) => { if (teksFokus(e.target)) document.body.classList.add('keyboard-open'); });
   document.addEventListener('focusout', () => { setTimeout(() => { document.body.classList.toggle('keyboard-open', teksFokus(document.activeElement)); if (A.tundaRender && !teksFokus(document.activeElement)) { A.tundaRender = false; render(); } }, 60); });
   document.getElementById('impor').addEventListener('change', (e) => { if (e.target.files[0]) impor(e.target.files[0]); e.target.value = ''; });

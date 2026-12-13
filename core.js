@@ -696,6 +696,117 @@
     return hasil;
   }
 
+
+  // ---------- AI & Evaluasi: bahan untuk Gemini (angka dihitung di sini, Gemini hanya menjelaskan) ----------
+  const bulatNaik = (n, k) => (n > 0 ? Math.ceil(n / k) * k : 0);
+  const median = (arr) => { if (!arr.length) return 0; const a = arr.slice().sort((x, y) => x - y), m = a.length >> 1; return a.length % 2 ? a[m] : (a[m - 1] + a[m]) / 2; };
+  /** Hash stabil (kunci cache insight): urutan kunci objek tidak berpengaruh. */
+  function kunciRingkasan(obj) {
+    const rapi = (v) => Array.isArray(v) ? v.map(rapi) : v && typeof v === 'object' ? Object.keys(v).sort().reduce((o, k) => { o[k] = rapi(v[k]); return o; }, {}) : v;
+    const s = JSON.stringify(rapi(obj)); let h = 5381;
+    for (let i = 0; i < s.length; i++) h = ((h * 33) ^ s.charCodeAt(i)) >>> 0;
+    return h.toString(16) + '_' + s.length;
+  }
+  /**
+   * Ringkasan angka bulan `ym` untuk Insight/Chat. Hanya angka dan nama kategori; tanpa transaksi mentah, saldo awal, atau nama akun.
+   * opsi.ringkas = true → hanya periode, arus kas, dan per kategori (untuk Chat beberapa bulan).
+   */
+  function ringkasanAI(st, ym, hariIni, opsi) {
+    hariIni = hariIni || tglWIB(new Date());
+    const ang = anggaranBulan(ym, st, hariIni), ak = arusKas(st.transaksi, ym);
+    const prev = tambahBulan(ym, -1), akPrev = arusKas(st.transaksi, prev), terpPrev = terpakaiPerKategori(st.transaksi, prev);
+    const berjalan = hariIni.slice(0, 7) === ym, hariBulan = hariDalamBulan(ym);
+    const hariBerjalan = berjalan ? Number(hariIni.slice(8, 10)) : hariBulan;
+    const perKat = ang.baris.filter((b) => b.kelompok === 'ber_pagu' && (b.pagu !== null || b.terpakai > 0)).map((b) => {
+      const o = { kategori_id: b.kategori_id, nama: b.nama, terpakai: b.terpakai, pagu: b.pagu, bulan_lalu: Math.max(0, terpPrev[b.kategori_id] || 0) };
+      if (b.pagu !== null) { o.persen_pagu = Math.round(b.persen * 100); o.status = b.status; o.sisa = b.sisa; }
+      return o;
+    });
+    const out = {
+      periode: { bulan: ym, hari_berjalan: hariBerjalan, hari_dalam_bulan: hariBulan, sisa_hari: berjalan ? ang.sisaHari : 0, berjalan },
+      arus_kas: { masuk_h: ak.masukH, masuk_s: ak.masukS, keluar: ak.keluar, selisih: ak.masukH - ak.keluar, masuk_h_bulan_lalu: akPrev.masukH, keluar_bulan_lalu: akPrev.keluar },
+      per_kategori: perKat,
+    };
+    if (opsi && opsi.ringkas) return out;
+    const r = ringkasSaldo(st.akun, st.transaksi), pg = pengamanCC(r, st.pengaturan && st.pengaturan.rasio_pengaman_cc);
+    const katNama = {}; for (const k of st.kategori) katNama[k.id] = k.nama;
+    const sumber = {};
+    for (const t of hidup(st.transaksi)) if (t.jenis === 'pemasukan' && bulanWIB(t.tanggal) === ym) { const n = (katNama[t.kategori_id] || 'Lainnya') + (t.tag === 'S' ? ' (S)' : ' (H)'); sumber[n] = (sumber[n] || 0) + t.nominal; }
+    const invest = ang.baris.find((b) => b.kelompok === 'investasi');
+    const belumSaldo = hidup(st.akun).filter((a) => a.aktif !== false && a.tipe !== 'piutang' && !a.saldo_diisi).length;
+    const asumsi = ang.baris.some((b) => b.kelompok === 'ber_pagu' && b.sumber_pagu === 'asumsi');
+    const antBaru = hidup(st.antrean).filter((k) => k.status === 'baru').length;
+    out.sumber_pemasukan = Object.keys(sumber).map((n) => ({ nama: n, nominal: sumber[n] }));
+    out.total_pagu = { pagu: ang.totalPagu, terpakai: ang.totalTerpakai, persen: Math.round(ang.persenTotal * 100) };
+    if (invest) out.investasi = { setoran: invest.realisasi || 0, target_setoran: invest.pagu || 0 };
+    out.tagihan_kredit = r.tagihanKredit;
+    out.pengaman_cc = { tagihan_cc_bca: pg.tagihan, rasio_likuid_per_tagihan: pg.rasioSekarang === null ? null : Math.round(pg.rasioSekarang * 10) / 10, ambang: pg.ambang, peringatan: pg.peringatan };
+    out.proyeksi = berjalan && hariBerjalan > 0 ? { pengeluaran_akhir_bulan_perkiraan: Math.round(ak.keluar / hariBerjalan * hariBulan), dasar: 'rata-rata harian bulan ini × jumlah hari bulan' } : null;
+    out.antrean_menunggu = antBaru;
+    out.akun_tanpa_saldo_awal = belumSaldo;
+    out.pagu_masih_asumsi = asumsi;
+    out.data_belum_final = ang.belumFinal || antBaru > 0 || belumSaldo > 0 || asumsi;
+    return out;
+  }
+
+  /**
+   * Saran pagu (spek 2.4). Dihitung kode; AI hanya menjelaskan. Tidak ditulis ke Sheets (tidak ada sheet Saran_Pagu):
+   * hasil dihitung saat kartu dibuka, pagu baru dibuat hanya saat pengguna menerima.
+   */
+  function saranPagu(st, hariIni) {
+    hariIni = hariIni || tglWIB(new Date());
+    const peng = st.pengaturan || {}, minHari = peng.min_hari_saran || 28, kelipatan = peng.kelipatan_saran || 50000, nBulan = peng.jendela_saran_bulan || 3;
+    const semua = hidup(st.transaksi).filter((t) => t.jenis !== 'penyesuaian');
+    if (!semua.length) return { aktif: false, alasan: 'belum_ada_data', hariTerkumpul: 0, minHari, sisaHari: minHari };
+    const pertama = tglWIB(semua.reduce((m, t) => (Date.parse(t.tanggal) < Date.parse(m) ? t.tanggal : m), semua[0].tanggal));
+    const hari = selisihHari(pertama, hariIni);
+    if (hari < minHari) return { aktif: false, alasan: 'data_kurang', hariTerkumpul: hari, minHari, sisaHari: minHari - hari, pertama };
+    const berjalan = hariIni.slice(0, 7), bulan = [];
+    for (let i = nBulan; i >= 1; i--) { const ym = tambahBulan(berjalan, -i); if (pertama <= ym + '-01') bulan.push(ym); }
+    const mode = bulan.length ? 'bulan_penuh' : 'skala_28_hari';
+    const dari = mode === 'bulan_penuh' ? bulan[0] + '-01' : tambahHari(hariIni, -27);
+    const sampai = mode === 'bulan_penuh' ? tambahHari(bulan[bulan.length - 1] + '-01', hariDalamBulan(bulan[bulan.length - 1]) - 1) : hariIni;
+    const katList = hidup(st.kategori).filter((k) => k.jenis === 'pengeluaran' && k.kelompok === 'ber_pagu');
+    const dalam = (t) => { const w = tglWIB(t.tanggal); return w >= dari && w <= sampai; };
+    const baris = [], besar = [];
+    for (const k of katList) {
+      const trx = semua.filter((t) => t.kategori_id === k.id && (t.jenis === 'pengeluaran' || t.jenis === 'refund') && !t.tidak_rutin && dalam(t));
+      const net = (arr) => Math.max(0, arr.reduce((s, t) => s + (t.jenis === 'refund' ? -t.nominal : t.nominal), 0));
+      let perBulan;
+      if (mode === 'bulan_penuh') perBulan = bulan.map((ym) => net(trx.filter((t) => bulanWIB(t.tanggal) === ym)));
+      else perBulan = [Math.round(net(trx) * (30.4375 / 28))];
+      const med = median(perBulan), rata = perBulan.length ? Math.round(perBulan.reduce((a, b) => a + b, 0) / perBulan.length) : 0;
+      const p = paguBerlaku(st.anggaran, k.id, berjalan);
+      const saran = med > 0 ? bulatNaik(Math.round(med), kelipatan) : null;
+      baris.push({ kategori_id: k.id, nama: k.nama, pagu_sekarang: p ? p.pagu : null, sumber_pagu: p ? p.sumber_pagu : '', saran, median: Math.round(med), rata_rata: rata, per_bulan: perBulan });
+      trx.filter((t) => t.jenis === 'pengeluaran').sort((a, b) => b.nominal - a.nominal).slice(0, 10)
+        .forEach((t) => besar.push({ id: t.id, kategori_id: k.id, tanggal: tglWIB(t.tanggal), nominal: t.nominal, keterangan: String(t.keterangan || '').slice(0, 40) }));
+    }
+    const belumFinal = hidup(st.antrean).some((k) => { if (k.status !== 'baru') return false; const w = String(k.tanggal_transaksi || k.diterima_at || '').slice(0, 10); return w >= dari && w <= sampai; });
+    return { aktif: true, mode, jendela: mode === 'bulan_penuh' ? bulan[0] + '..' + bulan[bulan.length - 1] : '28 hari terakhir (diskalakan ke 30,4 hari)', dari, sampai, bulan, hariTerkumpul: hari, minHari, baris, transaksi_besar: besar, belumFinal };
+  }
+  /** Terima saran pagu: baris Anggaran baru untuk bulan berjalan (pagu berversi), sumber 'saran_ai'. */
+  function terimaSaranPagu(anggaran, kategoriId, ym, saran, ctx) {
+    const r = ubahPagu(anggaran, kategoriId, ym, saran, ctx); r.sumber_pagu = 'saran_ai'; return r;
+  }
+  /** Tandai/lepas transaksi sebagai tidak rutin (mengecualikan dari Saran pagu; tetap memotong pagu bulan berjalan). */
+  function setTidakRutin(transaksi, id, nilai, ctx) {
+    const t = transaksi.find((x) => x.id === id && !x.deleted); if (!t) return null;
+    t.tidak_rutin = !!nilai; t.updated_at = isoWIB(ctx && ctx.now); t.rev = (t.rev || 1) + 1; return t;
+  }
+  /** Bahan Chat: ringkasan bulan terpilih + maks 300 transaksi (terbaru dulu), keterangan ≤ 40 huruf. Tanpa nomor rekening, saldo awal, atau log. */
+  function bahanChat(st, periode, hariIni, maks) {
+    hariIni = hariIni || tglWIB(new Date()); maks = maks || 300;
+    const ini = hariIni.slice(0, 7), bulan = periode === 'bulan_lalu' ? [tambahBulan(ini, -1)] : periode === 'tiga_bulan' ? [tambahBulan(ini, -2), tambahBulan(ini, -1), ini] : [ini];
+    const dari = bulan[0] + '-01', sampai = tambahHari(bulan[bulan.length - 1] + '-01', hariDalamBulan(bulan[bulan.length - 1]) - 1);
+    const akunNama = {}, katNama = {};
+    for (const a of st.akun) akunNama[a.id] = a.nama; for (const k of st.kategori) katNama[k.id] = k.nama;
+    const semua = hidup(st.transaksi).filter((t) => { const w = tglWIB(t.tanggal); return w >= dari && w <= sampai; }).sort((a, b) => Date.parse(b.tanggal) - Date.parse(a.tanggal));
+    const transaksi = semua.slice(0, maks).map((t) => ({ tanggal: tglWIB(t.tanggal), jenis: t.jenis, nominal: t.nominal, kategori: katNama[t.kategori_id] || '', akun: akunNama[t.akun_id] || '', keterangan: String(t.keterangan || '').replace(/\s+/g, ' ').trim().slice(0, 40) }));
+    const ringkasan = bulan.length === 1 ? ringkasanAI(st, bulan[0], hariIni) : { bulan: bulan.map((ym) => ringkasanAI(st, ym, hariIni, { ringkas: true })) };
+    return { periode, dari, sampai, ringkasan, transaksi, total_transaksi: semua.length, terpotong: semua.length > transaksi.length };
+  }
+
   return {
     tglWIB, bulanWIB, hariDalamBulan, tambahBulan, selisihHari, tambahHari, isoWIB, isoDariTanggal, buatId, hidup,
     dataAwal, AKUN_AWAL, KATEGORI_AWAL, PAGU_ASUMSI,
@@ -708,5 +819,6 @@
     buatTagihanManual, kartuAutodebetMenunggu, lengkapiDataAwal, terapkanUbah, ubahKartu, merchantKartu, merchantTransaksi, catatanMerchant, cariBelanjaAsal, buktiGabungan,
     sumberKartu, ringkasSumber, daftarAntrean, akunUntuk, bisaUbahKategori, bisaNonaktifKategori, tambahKategori, gantiNamaKategori, setAktifKategori, galatNamaKategori,
     parseKetikCepat,
+    kunciRingkasan, ringkasanAI, saranPagu, terimaSaranPagu, setTidakRutin, bahanChat,
   };
 });

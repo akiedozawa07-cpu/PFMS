@@ -686,3 +686,16 @@ button.badge { min-height: 0; cursor: pointer; font-family: inherit; }
 .tagihan-kartu { display: block; width: 100%; text-align: left; }
 .tagihan-rinci { display: flex; flex-wrap: wrap; gap: 8px 14px; margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--pfms-border-subtle); }
 .tagihan-baris { gap: 8px; justify-content: flex-start; font-size: 12px; }
+
+/* ───────── AI & Evaluasi: Insight, Chat, Saran pagu (ai.js) ───────── */
+.ai-bagian { margin-top: 10px; }
+.ai-item { padding: 10px 0; border-top: 1px solid var(--pfms-border-subtle); min-width: 0; }
+.ai-bagian > .lab + .ai-item { border-top: 0; }
+.ai-item .t, .ai-poin .t { font-size: 14px; line-height: 1.45; overflow-wrap: anywhere; word-break: normal; }
+.ai-poin { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; }
+.ai-chat { display: flex; flex-direction: column; gap: 8px; max-height: 360px; overflow-y: auto; padding: 4px 0; }
+.ai-msg { max-width: 88%; padding: 8px 12px; border-radius: 14px; font-size: 14px; line-height: 1.45; overflow-wrap: anywhere; min-width: 0; }
+.ai-msg.user { align-self: flex-end; background: var(--pfms-violet-tint); border: 1px solid rgba(148, 117, 232, 0.32); }
+.ai-msg.model { align-self: flex-start; background: var(--pfms-surface-soft); border: 1px solid var(--pfms-border-subtle); }
+.ai-teks { white-space: pre-wrap; }
+.ai-item .chips .btn { white-space: normal; text-align: left; height: auto; }
